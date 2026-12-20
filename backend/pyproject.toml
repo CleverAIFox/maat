@@ -1,0 +1,20 @@
+[project]
+name = "maat"
+version = "0.1.0"
+description = "서울시 조례와 상위법령 사이의 불일치를 찾아 근거와 함께 보여 주는 도구"
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = []
+
+[project.scripts]
+maat = "maat:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+]
