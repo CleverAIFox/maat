@@ -2,6 +2,9 @@
 # 저장소 설정을 코드로 남긴다. 저장소 루트에서 실행: bash scripts/github-settings.sh
 set -euo pipefail
 
+# 비공개 저장소(무료 요금제)는 비밀값 스캔(422)과 룰셋을 쓸 수 없어 건너뛰고 이유를 출력한다.
+private=$(gh repo view --json isPrivate --jq .isPrivate)
+
 # 병합 방식: 스쿼시만, PR 제목이 커밋 제목, 자동 병합 허용, 병합 후 브랜치 삭제
 gh repo edit \
   --description "서울시 조례와 상위법령 사이의 불일치를 찾아 근거와 함께 보여 주는 도구" \
@@ -11,11 +14,19 @@ gh api -X PATCH 'repos/{owner}/{repo}' \
   -f squash_merge_commit_title=PR_TITLE -f squash_merge_commit_message=PR_BODY >/dev/null
 
 # 보안: 비밀값 스캔과 푸시 차단, 취약점 알림, 비공개 취약점 신고
-gh api -X PATCH 'repos/{owner}/{repo}' \
-  -f 'security_and_analysis[secret_scanning][status]=enabled' \
-  -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled' >/dev/null
-gh api -X PUT 'repos/{owner}/{repo}/vulnerability-alerts' >/dev/null
-gh api -X PUT 'repos/{owner}/{repo}/private-vulnerability-reporting' >/dev/null
+if [[ "$private" == "true" ]]; then
+  echo "비밀값 스캔: 건너뜀. 개인 계정의 비공개 저장소에서는 쓸 수 없습니다. 커밋 훅의 gitleaks가 대신 막습니다."
+  gh api -X PUT 'repos/{owner}/{repo}/vulnerability-alerts' >/dev/null \
+    || echo "취약점 알림: 켜지 못했습니다(비공개 저장소). 저장소 설정에서 확인하세요."
+  gh api -X PUT 'repos/{owner}/{repo}/private-vulnerability-reporting' >/dev/null \
+    || echo "비공개 취약점 신고: 켜지 못했습니다(비공개 저장소). 저장소 설정에서 확인하세요."
+else
+  gh api -X PATCH 'repos/{owner}/{repo}' \
+    -f 'security_and_analysis[secret_scanning][status]=enabled' \
+    -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled' >/dev/null
+  gh api -X PUT 'repos/{owner}/{repo}/vulnerability-alerts' >/dev/null
+  gh api -X PUT 'repos/{owner}/{repo}/private-vulnerability-reporting' >/dev/null
+fi
 
 # CodeQL 기본 설정. 분석할 코드가 아직 없으면 실패하므로, 코드가 생긴 뒤 다시 실행한다.
 gh api -X PATCH 'repos/{owner}/{repo}/code-scanning/default-setup' -f state=configured >/dev/null \
@@ -41,11 +52,24 @@ if [[ -t 1 ]]; then
   fi
 fi
 
-# main 룰셋(이미 있으면 갱신)
+# main 룰셋(이미 있으면 갱신). 비공개 저장소는 건너뛴다.
+if [[ "$private" == "true" ]]; then
+  echo "룰셋: 건너뜀. 무료 요금제의 비공개 저장소에서는 룰셋을 쓸 수 없습니다. main 보호와 필수 검사가 없으니 just ship으로만 병합하세요."
+  echo "설정 완료(비공개 저장소: 비밀값 스캔·룰셋 제외)"
+  exit 0
+fi
 id=$(gh api 'repos/{owner}/{repo}/rulesets' --jq '.[] | select(.name=="main") | .id')
 if [[ -n "$id" ]]; then
   gh api -X PUT "repos/{owner}/{repo}/rulesets/$id" --input .github/ruleset.json >/dev/null
 else
-  gh api -X POST 'repos/{owner}/{repo}/rulesets' --input .github/ruleset.json >/dev/null
+  id=$(gh api -X POST 'repos/{owner}/{repo}/rulesets' --input .github/ruleset.json --jq .id)
 fi
+
+# 확인: 필수 검사를 관리자도 우회하지 못한다(우회 목록이 비었고, 지금 사용자도 우회할 수 없음)
+bypass=$(gh api "repos/{owner}/{repo}/rulesets/$id" --jq '"\(.bypass_actors | length) \(.current_user_can_bypass)"')
+if [[ "$bypass" != "0 never" ]]; then
+  echo "룰셋 확인 실패: 우회할 수 있는 사람이 있습니다(우회 목록 수, 지금 사용자: $bypass)."
+  exit 1
+fi
+echo "룰셋 확인: 관리자도 필수 검사를 우회할 수 없음"
 echo "설정 완료"
