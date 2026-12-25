@@ -2,24 +2,40 @@
 
 에이전트가 이 저장소에서 지킬 규칙이다. 사람도 같은 규칙을 따른다.
 
+이 파일은 aind 템플릿이 관리하고 템플릿 갱신 때 덮어쓴다. 이 저장소만의 맥락과 규칙은 [PROJECT.md](PROJECT.md)에 쓴다. 작업을 시작하기 전에 PROJECT.md를 읽는다. 두 파일이 부딪치면 이 파일을 따르고, 부딪친 곳을 사람에게 알린다.
+
 ## 작업 흐름
 
-- main에 직접 쓰지 않는다. 브랜치에서 작업하고 PR로 올린다. 병합은 사람이 정한다.
+- main에 직접 쓰지 않는다. `just ship`이 브랜치를 만들어 PR을 올리고, 필수 검사를 통과하면 GitHub가 자동 병합한다.
+- 파일 변경은 `just ship`으로만 올린다. 이슈와 댓글은 `gh`로 직접 써도 된다.
 - 커밋 메시지와 PR 제목은 [docs/guides/commit.md](docs/guides/commit.md)를 따른다.
 - PR을 올리기 전에 `just check`를 통과시킨다.
+- 스킬은 `.agents/skills/<이름>/SKILL.md`에 쓴다. `.claude/skills/<이름>`은 그 폴더를 가리키는 링크로만 두고, `just setup`이 만든다.
+- 공통 버튼은 `setup`·`check`·`ship`·`sync`·`clean` 다섯이다. 이 저장소만의 레시피는 같은 명령을 손으로 세 번 친 뒤에 `project.just`에 만든다.
+
+## 할 일 배정
+
+- 작업 중 발견한 일은 지금 일을 막을 때만 현재 버전(마일스톤)에 넣는다. 나머지는 이슈로 만들고, 넣을 버전과 그 이유를 적어 뒤 버전에 배정한다. 마일스톤은 `just milestone <버전>`으로 만든다.
+- 두 번 밀린 이슈는 다음 릴리스에서 하거나 닫는다.
 
 ## 사실과 출처
 
 - 확인하지 않은 사실은 쓰지 않는다. 출처가 없으면 「확인 필요」로 표시한다.
 - 비밀값과 개인정보는 파일에 쓰지 않는다.
+- 외부 근거(논문·공식 문서·빅테크 사례)를 쓰면 vault에 자료 노트 이슈를 만든다.
+- 두 곳 이상에서 쓰일 규칙·절차는 aind 템플릿 이슈로 올린다. 이 저장소에만 해당하는 부분만 이 저장소 이슈로 남긴다. 이슈의 "근거 / 템플릿 변경 / 템플릿 밖에서 프로젝트가 따로 할 일" 칸을 채우고, 선행 이슈는 본문에 `선행: #번호`로 적는다.
 
 ## 하지 않는 것
 
 - 여러 파일의 본문을 일괄 치환(sed 등)하지 않는다.
 - 검사를 끄거나 약화하지 않는다. 테스트 삭제, assert 약화, 훅 건너뛰기를 하지 않는다.
+- 강제 푸시, 골든·스냅숏 파일 갱신, 사인오프·PR 승인은 사람이 한다. Claude Code에서는 `.claude/settings.json`과 `.claude/hooks/guard.py`가 막는다.
 - 파일을 지우거나 옮기기 전에 사람에게 묻는다.
+- 도구별 지침 파일(CLAUDE.md, CLAUDE.local.md, HERMES.md, .hermes.md, AGENTS.override.md, .cursorrules, .kiro/steering/)을 만들지 않는다. git이 추적하지 않는 파일도 에이전트가 읽으므로 무시된 파일도 두지 않는다. 훅과 CI, `just check`가 막는다.
 
 ## 결정 기록
 
 - [docs/guides/adr.md](docs/guides/adr.md)의 기준에 하나라도 해당하는 결정은 `docs/adr/`에 ADR로 남긴다.
+- ADR의 `status`를 `accepted`로 바꾸는 결정은 사용자만 한다. 에이전트는 `proposed`로 쓴다.
+- 데이터를 분석해 결정의 근거로 쓰면 [docs/analysis/_template.md](docs/analysis/_template.md) 양식으로 분석 노트를 남긴다. 출력 로그는 남기지 않고 재현 명령을 적는다.
 - 문서 주석은 [docs/guides/docstring.md](docs/guides/docstring.md)를 따른다.

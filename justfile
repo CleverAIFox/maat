@@ -3,22 +3,26 @@ set positional-arguments
 default:
     @just --list
 
-# 클론 직후 한 번: 훅 설치, 언어 도구 설치
+# 클론 직후 한 번: 훅 설치, 스킬 링크, 언어 도구 설치
 setup:
     pre-commit install
+    python3 scripts/skills.py --link
     mise install
 
-# 커밋 전 검사 전체 실행
+# 커밋 전 검사 전체 실행. 도구별 지침 파일은 git이 추적하지 않는 것까지 찾는다.
 check:
     pre-commit run --all-files
+    python3 .claude/hooks/guard.py --scan .
+    python3 scripts/skills.py --check
 
 # Python 타입 검사와 시험
 check-python:
     cd backend && uv run pyright && uv run pytest
 
-# 변경을 브랜치로 커밋하고 PR을 열어, CI 통과 시 자동 병합
-# 예: just ship "docs: 원칙 7개 초안"
-ship msg:
+# 변경을 브랜치로 커밋하고 PR을 열어 자동 병합을 켠 뒤, 필수 검사와 병합을 기다려 just sync
+# 근거를 두 번째 인자로 주거나 물음에 답한다. 본문을 더 쓰려면 SHIP_BODY_FILE=<파일>.
+# 예: just ship "docs: 원칙 7개 초안" "CleverAIFox/vault#38"
+ship msg evidence="":
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -z "$(git status --porcelain)" ]]; then
@@ -28,6 +32,19 @@ ship msg:
     git status --short
     read -r -p "위 변경을 모두 커밋할까요? [y/N] " ok
     [[ "$ok" == "y" ]] || exit 1
+    evidence="$2"
+    if [[ -z "$evidence" ]]; then
+        read -r -p "근거(출처·링크. 없으면 '없음: 이유'): " evidence
+    fi
+    # PR 본문: SHIP_BODY_FILE(무엇·왜·갱신 시 영향 등, 선택) + 근거 칸. CI와 같은 규칙으로 먼저 검사한다.
+    body="$(mktemp)"
+    trap 'rm -f "$body"' EXIT
+    if [[ -n "${SHIP_BODY_FILE:-}" ]]; then
+        cat "$SHIP_BODY_FILE" > "$body"
+        printf '\n\n' >> "$body"
+    fi
+    printf '## 근거\n\n%s\n' "$evidence" >> "$body"
+    python3 scripts/pr_evidence.py < "$body"
     branch="work/$(date +%Y%m%d-%H%M%S)"
     git switch -c "$branch"
     git add -A
@@ -37,9 +54,34 @@ ship msg:
         git commit -m "$1"
     fi
     git push -u origin "$branch"
-    gh pr create --fill
+    gh pr create --title "$1" --body-file "$body"
     gh pr merge --auto --squash --delete-branch
-    git switch main
+    echo "필수 검사와 병합을 기다립니다(최대 30분). 기다리지 않으려면 Ctrl-C, 나중에 just sync."
+    deadline=$(( $(date +%s) + 1800 ))
+    while :; do
+        state=$(gh pr view "$branch" --json state --jq .state)
+        if [[ "$state" == "MERGED" ]]; then
+            echo "병합됨."
+            break
+        fi
+        if [[ "$state" != "OPEN" ]]; then
+            echo "PR이 병합되지 않고 닫혔습니다. gh pr view $branch 로 확인하세요."
+            exit 1
+        fi
+        # 검사가 아직 등록되지 않았으면 gh가 오류를 내므로 실패 0개로 본다.
+        failed=$(gh pr checks "$branch" --required --json bucket --jq '[.[] | select(.bucket == "fail" or .bucket == "cancel")] | length' 2>/dev/null || true)
+        if [[ -n "$failed" && "$failed" != "0" ]]; then
+            echo "필수 검사가 실패했습니다. 이 브랜치($branch)에서 고쳐 커밋하고 git push 하면 다시 검사합니다."
+            gh pr checks "$branch" --required || true
+            exit 1
+        fi
+        if (( $(date +%s) > deadline )); then
+            echo "30분 안에 병합되지 않았습니다. 병합되면 just sync를 실행하세요."
+            exit 1
+        fi
+        sleep 15
+    done
+    just sync
 
 # Renovate를 이 저장소에 바로 한 번 돌린다(대시보드 체크박스를 누른 뒤 등)
 # Renovate는 aind 저장소의 워크플로가 돌린다.
@@ -52,13 +94,33 @@ renovate:
     gh workflow run renovate.yml -R "$tpl" -f repo="$repo"
     echo "$tpl 에서 $repo 대상 Renovate를 시작했습니다. 진행: gh run list -R $tpl --workflow renovate.yml --limit 1"
 
-# 병합 뒤 main 최신화, 원격에서 지워진 로컬 브랜치 삭제
+# 마일스톤(버전)을 만든다. 이미 있으면 그대로 둔다. 이슈 배정은 gh issue edit <번호> --milestone <버전>
+# 예: just milestone 0.8.0 "비밀값과 환경 재현"
+milestone version desc="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if gh api 'repos/{owner}/{repo}/milestones?state=all' --paginate --jq '.[].title' | grep -qxF "$1"; then
+        echo "마일스톤 $1 이 이미 있습니다."
+    else
+        gh api -X POST 'repos/{owner}/{repo}/milestones' -f title="$1" -f description="$2" --jq '"마일스톤 \(.title) 을 만들었습니다: \(.html_url)"'
+    fi
+
+# git이 무시하는 파일 정리: .tmp/는 묻지 않고 지우고, 규칙(.clean-rules)에 없는 것은 묻는다
+# 먼저 보기만: just clean --dry-run
+clean *args:
+    python3 scripts/clean.py "$@"
+
+# 병합 뒤 main 최신화, 끝난 원격 작업 브랜치 삭제, just clean, 원격에서 지워진 로컬 브랜치 삭제
+# 원격은 work/*·renovate/* 중 PR이 병합·닫혔고 끝 커밋이 그 PR과 같은 것만 지운다. 먼저 보기만: python3 scripts/prune_branches.py --dry-run
 sync:
     #!/usr/bin/env bash
     set -euo pipefail
     git switch main
     git pull --ff-only
     git fetch --prune
+    python3 scripts/prune_branches.py
+    just clean
+    # 아래 반복문은 0.6.0의 끝부분과 같게 둔다. 하위 저장소가 이 뒤에 import 줄을 넣어 두어, 끝이 바뀌면 갱신이 충돌한다.
     for b in $(git branch --format '%(refname:short) %(upstream:track)' | awk '$2 == "[gone]" {print $1}'); do
         git branch -D "$b"
     done
