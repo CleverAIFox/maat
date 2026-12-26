@@ -12,6 +12,9 @@
   기다림 = min(min·delivery-count, max)라 10초, 20초, 30초가 된다.
 - DLQ로 옮기다 잃지 않게 최소 한 번 데드레터링(at-least-once)을 쓴다.
   이 방식은 overflow가 reject-publish여야 한다.
+- 소비자 시간 초과: 2시간 안에 ack하지 않으면 RabbitMQ가 소비자를 취소하고 메시지를
+  큐로 돌린다(`x-consumer-timeout`, 밀리초, RabbitMQ 4.3+ 쿼럼 대기열). 이때는
+  acquired-count만 늘고 delivery-count는 늘지 않는다(ADR-0006).
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ DLQ = "maat.judge.dlq"
 DELIVERY_LIMIT = 3
 RETRY_MIN_MS = 10_000
 RETRY_MAX_MS = 30_000
+CONSUMER_TIMEOUT_MS = 2 * 60 * 60 * 1000  # 2시간(사용자 승인, 2026-12-27)
 
 QUEUE_ARGS: dict[str, Any] = {
     "x-queue-type": "quorum",
@@ -37,6 +41,7 @@ QUEUE_ARGS: dict[str, Any] = {
     "x-delayed-retry-type": "failed",
     "x-delayed-retry-min": RETRY_MIN_MS,
     "x-delayed-retry-max": RETRY_MAX_MS,
+    "x-consumer-timeout": CONSUMER_TIMEOUT_MS,
 }
 DLQ_ARGS: dict[str, Any] = {"x-queue-type": "quorum"}
 
