@@ -7,6 +7,8 @@
 - hang: 아무것도 저장하지 않고 멈춘다. 시험이 소비자를 죽여 "ack 전에 끊김"을 만든다.
 - hang_after_save: 저장을 커밋한 뒤 ack 전에 멈춘다.
   다시 들어와도 한 번만 저장되는지 본다.
+- slow: MAAT_SLOW_SECONDS초(기본 10) 걸린 뒤 저장하고 ack한다.
+  하트비트 시간보다 오래 걸려도 연결이 끊기지 않는지 본다.
 
     just secret run uv run --directory backend python -m maat.entry.worker.consumer
 """
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Any
 
@@ -38,11 +41,18 @@ def main() -> None:
     """큐에서 작업을 하나씩 받아 처리한다."""
     conn = db.connect()
     db.ensure_tables(conn)
-    mq = connect()
+    closed = threading.Event()
+
+    def on_close(_connection: Any, reason: object) -> None:
+        log("connection_closed", reason=str(reason))
+        closed.set()
+
+    mq = connect(on_close)
     channel = mq.channel()
     topology.declare(channel)
     channel.basic_qos(prefetch_count=1)
     base = float(os.environ.get("MAAT_RETRY_BASE_SECONDS", "1.0"))
+    slow = float(os.environ.get("MAAT_SLOW_SECONDS", "10"))
 
     def on_message(ch: Any, method: Any, props: Any, body: bytes) -> None:
         job = json.loads(body)
@@ -52,25 +62,29 @@ def main() -> None:
 
         if job["kind"] == "fail":
             try:
-                call(always_fails, base=base, sleep=mq.sleep)
+                call(always_fails, base=base)
             except TransientError:
                 log("rejected", message_id=message_id, reason="3회 실패")
                 ch.basic_reject(method.delivery_tag, requeue=False)
                 return
         if job["kind"] == "hang":
-            while True:
-                time.sleep(3600)
+            threading.Event().wait()
+        if job["kind"] == "slow":
+            time.sleep(slow)
 
         saved = db.save_once(conn, message_id, job)
         log("saved" if saved else "duplicate", message_id=message_id)
         if job["kind"] == "hang_after_save":
-            while True:
-                time.sleep(3600)
+            threading.Event().wait()
         ch.basic_ack(method.delivery_tag)
+        log("acked", message_id=message_id)
 
     channel.basic_consume(topology.QUEUE, on_message, auto_ack=False)
     log("ready", queue=topology.QUEUE)
-    channel.start_consuming()
+    # 받은 메시지는 채널의 작업 스레드가 처리한다.
+    # 이 스레드는 연결이 닫힐 때까지 기다린다.
+    closed.wait()
+    raise SystemExit(1)
 
 
 if __name__ == "__main__":

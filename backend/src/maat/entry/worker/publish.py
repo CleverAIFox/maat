@@ -7,14 +7,16 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import uuid
+from typing import Any
 
 import pika
 
 from maat.entry.worker import topology
 from maat.entry.worker.connection import connect
 
-KINDS = ("ok", "fail", "hang", "hang_after_save")
+KINDS = ("ok", "fail", "hang", "hang_after_save", "slow")
 
 
 def publish(kind: str, message_id: str | None = None) -> str:
@@ -28,8 +30,8 @@ def publish(kind: str, message_id: str | None = None) -> str:
         메시지 id.
 
     Raises:
-        pika.exceptions.UnroutableError: 큐로 가지 못했을 때.
-        pika.exceptions.NackError: RabbitMQ가 받지 않았을 때.
+        RuntimeError: 큐로 가지 못했거나 RabbitMQ가 받지 않았을 때.
+        TimeoutError: 10초 안에 발행 확인이 오지 않았을 때.
     """
     if kind not in KINDS:
         raise ValueError(f"kind는 {KINDS} 중 하나")
@@ -38,7 +40,18 @@ def publish(kind: str, message_id: str | None = None) -> str:
     try:
         channel = mq.channel()
         topology.declare(channel)
-        channel.confirm_delivery()
+        confirmed = threading.Event()
+        result: dict[str, Any] = {}
+
+        def on_return(*_: Any) -> None:
+            result["returned"] = True
+
+        def on_confirm(frame: Any) -> None:
+            result["ack"] = isinstance(frame.method, pika.spec.Basic.Ack)
+            confirmed.set()
+
+        channel.add_on_return_callback(on_return)
+        channel.confirm_delivery(on_confirm)
         channel.basic_publish(
             topology.EXCHANGE,
             topology.ROUTING_KEY,
@@ -50,6 +63,11 @@ def publish(kind: str, message_id: str | None = None) -> str:
             ),
             mandatory=True,
         )
+        # 큐로 못 간 메시지는 return이 ack보다 먼저 온다(같은 작업 스레드에서 차례로).
+        if not confirmed.wait(10):
+            raise TimeoutError("발행 확인이 10초 안에 오지 않았다")
+        if result.get("returned") or not result["ack"]:
+            raise RuntimeError(f"발행 실패: {result}")
     finally:
         mq.close()
     return message_id
