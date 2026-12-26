@@ -1,0 +1,110 @@
+"""#55 완료 기준과 재전달 규칙 시험."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+
+import psycopg
+import pytest
+
+from maat.adapters import db
+from maat.entry.worker.publish import publish
+
+from .conftest import Consumer, dlq_get, queue_depth, saved_count
+
+
+def test_fake_job_passes_through(consumers: list[Consumer]) -> None:
+    mid = publish("ok")
+    consumers.append(c := Consumer())
+    c.wait_for("saved", mid)
+    assert saved_count(mid) == 1
+    assert queue_depth() == 0
+
+
+def test_three_failures_go_to_dlq(consumers: list[Consumer]) -> None:
+    mid = publish("fail")
+    consumers.append(c := Consumer())
+    c.wait_for("rejected", mid)
+    headers = dlq_get(mid)
+    assert headers is not None, "DLQ에 없다"
+    assert headers["x-first-death-reason"] == "rejected"
+    assert saved_count(mid) == 0
+
+
+def test_same_message_twice_saved_once(consumers: list[Consumer]) -> None:
+    mid = publish("ok")
+    publish("ok", mid)
+    consumers.append(c := Consumer())
+    c.wait_for("saved", mid)
+    c.wait_for("duplicate", mid)
+    assert saved_count(mid) == 1
+
+
+def test_killed_mid_job_is_redelivered_and_saved_once(
+    consumers: list[Consumer],
+) -> None:
+    mid = publish("hang_after_save")
+    consumers.append(first := Consumer())
+    first.wait_for("saved", mid)
+    first.kill()  # 저장은 커밋했고 ack는 못 했다
+    consumers.append(second := Consumer())
+    again = second.wait_for("received", mid, timeout=30)
+    assert again["delivery_count"] == 1
+    second.wait_for("duplicate", mid)
+    assert saved_count(mid) == 1
+
+
+def test_job_that_kills_every_consumer_goes_to_dlq_after_three_redeliveries(
+    consumers: list[Consumer],
+) -> None:
+    mid = publish("hang")
+    counts: list[int] = []
+    waits: list[float] = []
+    killed_at = None
+    for _ in range(5):
+        consumers.append(c := Consumer())
+        try:
+            rec = c.wait_for("received", mid, timeout=45)
+        except TimeoutError:
+            c.kill()
+            break
+        counts.append(rec["delivery_count"])
+        if killed_at is not None:
+            waits.append(rec["at"] - killed_at)
+        c.kill()
+        killed_at = time.monotonic()
+    print(
+        "delivery_count:", counts, "다시 들어오기까지 초:", [round(w, 1) for w in waits]
+    )
+    assert counts == [0, 1, 2, 3]
+    assert [round(w / 10) for w in waits] == [1, 2, 3]  # 10초, 20초, 30초
+    headers = dlq_get(mid, timeout=15)
+    assert headers is not None, "DLQ에 없다"
+    assert headers["x-first-death-reason"] == "delivery_limit"
+    assert saved_count(mid) == 0
+
+
+def test_engine_account_cannot_write_outside_maat_schema() -> None:
+    with db.connect() as conn:
+        conn.autocommit = True
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("CREATE SCHEMA app")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("CREATE TABLE public.t (x int)")
+
+
+def test_ports_open_only_on_local_mac() -> None:
+    out = subprocess.run(
+        ["docker", "compose", "config", "--format", "json"],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd="..",
+    ).stdout
+    ports = [
+        p for s in json.loads(out)["services"].values() for p in s.get("ports", [])
+    ]
+    assert ports
+    assert {p["host_ip"] for p in ports} == {"127.0.0.1"}
