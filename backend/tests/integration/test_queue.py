@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import subprocess
 import time
+import urllib.request
 
 import psycopg
 import pytest
 
 from maat.adapters import db
+from maat.entry.worker import topology
 from maat.entry.worker.publish import publish
 
 from .conftest import Consumer, dlq_get, queue_depth, saved_count
@@ -107,6 +111,19 @@ def test_job_longer_than_heartbeat_keeps_connection_and_runs_once(
     ] == [0]
     assert saved_count(mid) == 1
     assert queue_depth() == 0
+
+
+def test_judge_queue_has_its_settings_on_the_broker() -> None:
+    # 선언한 인자가 RabbitMQ에 실제로 걸려 있는지 관리 API로 본다.
+    url = "http://127.0.0.1:15672/api/queues/%2F/" + topology.QUEUE
+    req = urllib.request.Request(url)
+    cred = f"{os.environ['MAAT_RABBITMQ_USER']}:{os.environ['MAAT_RABBITMQ_PASSWORD']}"
+    req.add_header("Authorization", "Basic " + base64.b64encode(cred.encode()).decode())
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        args = json.load(resp)["arguments"]
+    print("maat.judge 인자:", args)
+    assert args == topology.QUEUE_ARGS
+    assert args["x-consumer-timeout"] == 7_200_000
 
 
 def test_engine_account_cannot_write_outside_maat_schema() -> None:
