@@ -1,0 +1,36 @@
+# 통합 시험: PostgreSQL·RabbitMQ를 켜고 backend/tests/integration을 돌린다(#55).
+# python.yml은 aind 템플릿이 관리하므로 이 파일을 따로 둔다(프로젝트 소유).
+# 계정은 이 작업 안에서만 쓰고 사라지는 가짜 값이다. 키체인의 값은 쓰지 않는다(사용자 승인, 2026-12-27).
+# 필수 검사: .github/ruleset-integration.json(PROJECT.md 「통합 시험」).
+name: integration
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 이 작업에서만 쓰는 가짜 계정 만들기
+        run: |
+          for name in MAAT_DB_USER MAAT_DB_PASSWORD MAAT_RABBITMQ_USER MAAT_RABBITMQ_PASSWORD; do
+            value="ci$(openssl rand -hex 16)"
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+      - run: docker compose up -d --wait
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - working-directory: backend
+        run: |
+          uv sync --locked
+          uv run pytest tests/integration -v
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
