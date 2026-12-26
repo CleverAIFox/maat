@@ -6,7 +6,7 @@ name: maat
 
 services:
   postgres:
-    image: postgres:18
+    image: postgres:19
     environment:
       POSTGRES_DB: maat
       # 관리 계정 postgres는 컨테이너 안 소켓으로만 들어온다(init 스크립트가 바깥 접속을 막는다).
