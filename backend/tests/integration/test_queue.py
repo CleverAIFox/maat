@@ -86,6 +86,29 @@ def test_job_that_kills_every_consumer_goes_to_dlq_after_three_redeliveries(
     assert saved_count(mid) == 0
 
 
+def test_job_longer_than_heartbeat_keeps_connection_and_runs_once(
+    consumers: list[Consumer],
+) -> None:
+    # 하트비트를 2초로 줄이고 작업은 10초 걸리게 한다.
+    # 예전 BlockingConnection은 이 작업 중에 연결이 끊겼다(PR 본문의 대조 실험).
+    consumers.append(c := Consumer(MAAT_RABBITMQ_HEARTBEAT="2", MAAT_SLOW_SECONDS="10"))
+    mid = publish("slow")
+    start = c.wait_for("received", mid)
+    done = c.wait_for("acked", mid, timeout=30)
+    print("걸린 초:", round(done["at"] - start["at"], 1))
+    assert done["at"] - start["at"] >= 10
+    after = publish("ok")  # 같은 연결로 다음 작업도 받는다
+    c.wait_for("acked", after)
+    assert not [r for r in c.seen if r["event"] == "connection_closed"]
+    assert [
+        r["delivery_count"]
+        for r in c.seen
+        if r.get("message_id") == mid and r["event"] == "received"
+    ] == [0]
+    assert saved_count(mid) == 1
+    assert queue_depth() == 0
+
+
 def test_engine_account_cannot_write_outside_maat_schema() -> None:
     with db.connect() as conn:
         conn.autocommit = True

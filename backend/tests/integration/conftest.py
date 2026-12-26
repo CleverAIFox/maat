@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -35,8 +35,8 @@ from maat.entry.worker.connection import connect  # noqa: E402
 class Consumer:
     """소비자 프로세스 하나. 표준 출력의 기록 줄을 모은다."""
 
-    def __init__(self) -> None:
-        env = {**os.environ, "MAAT_RETRY_BASE_SECONDS": "0.05"}
+    def __init__(self, **extra_env: str) -> None:
+        env = {**os.environ, "MAAT_RETRY_BASE_SECONDS": "0.05", **extra_env}
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "maat.entry.worker.consumer"],
             stdout=subprocess.PIPE,
@@ -44,13 +44,16 @@ class Consumer:
             env=env,
         )
         self.lines: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.seen: list[dict[str, Any]] = []
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
         assert self.proc.stdout
         for line in self.proc.stdout:
             print("소비자:", line.rstrip())
-            self.lines.put(json.loads(line))
+            rec = json.loads(line)
+            self.seen.append(rec)
+            self.lines.put(rec)
 
     def wait_for(
         self, event: str, message_id: str, timeout: float = 60
@@ -107,7 +110,8 @@ def dlq_get(message_id: str, timeout: float = 10) -> dict[str, Any] | None:
     try:
         ch = mq.channel()
         while time.monotonic() < end:
-            method, props, _ = ch.basic_get(topology.DLQ, auto_ack=True)
+            got = cast(tuple[Any, Any, Any], ch.basic_get(topology.DLQ, auto_ack=True))
+            method, props, _ = got
             if method and props is not None and props.message_id == message_id:
                 return {str(k): v for k, v in (props.headers or {}).items()}
             if not method:
