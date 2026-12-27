@@ -112,12 +112,17 @@ milestone version desc="":
         gh api -X POST 'repos/{owner}/{repo}/milestones' -f title="$1" -f description="$2" --jq '"마일스톤 \(.title) 을 만들었습니다: \(.html_url)"'
     fi
 
+# 이 저장소가 받은 일: 주인의 이슈(급함 먼저, 오래된 것 순, 선행이 열린 것은 뒤로), 초안 PR, 받지 않은 aind 판, 라벨 사람(따로)
+# 주인이 아닌 사람의 이슈·PR·댓글은 제목과 개수만 "확인 필요"로. GitHub를 못 읽으면 오류로 끝난다. 읽기만 한다.
+inbox:
+    python3 scripts/inbox.py
+
 # git이 무시하는 파일 정리: .tmp/는 묻지 않고 지우고, 규칙(.clean-rules)에 없는 것은 묻는다
 # 먼저 보기만: just clean --dry-run
 clean *args:
     python3 scripts/clean.py "$@"
 
-# 병합 뒤 main 최신화, 끝난 원격 작업 브랜치 삭제, just clean, 원격에서 지워진 로컬 브랜치 삭제
+# 병합 뒤 main 최신화, 끝난 원격 작업 브랜치 삭제, just clean, vault 노트 링크·aind 판 알림, 원격에서 지워진 로컬 브랜치 삭제
 # 원격은 work/*·renovate/* 중 PR이 병합·닫혔고 끝 커밋이 그 PR과 같은 것만 지운다. 먼저 보기만: python3 scripts/prune_branches.py --dry-run
 sync:
     #!/usr/bin/env bash
@@ -127,6 +132,8 @@ sync:
     git fetch --prune
     python3 scripts/prune_branches.py
     just clean
+    # 이 저장소가 기대는 vault 노트와 aind 판이 바뀌었는지 본다. 무엇을 찾아도 막지 않는다.
+    python3 scripts/upstream.py
     # 아래 반복문은 0.6.0의 끝부분과 같게 둔다. 하위 저장소가 이 뒤에 import 줄을 넣어 두어, 끝이 바뀌면 갱신이 충돌한다.
     for b in $(git branch --format '%(refname:short) %(upstream:track)' | awk '$2 == "[gone]" {print $1}'); do
         git branch -D "$b"
