@@ -16,7 +16,7 @@ import pika
 from maat.entry.worker import topology
 from maat.entry.worker.connection import connect
 
-KINDS = ("ok", "fail", "hang", "hang_after_save", "slow")
+KINDS = ("ok", "fail", "hang", "hang_after_save", "slow", "bad_ack")
 
 
 def publish(kind: str, message_id: str | None = None) -> str:
@@ -36,6 +36,21 @@ def publish(kind: str, message_id: str | None = None) -> str:
     if kind not in KINDS:
         raise ValueError(f"kind는 {KINDS} 중 하나")
     message_id = message_id or str(uuid.uuid4())
+    publish_body(json.dumps({"kind": kind}).encode(), message_id)
+    return message_id
+
+
+def publish_body(body: bytes, message_id: str | None) -> None:
+    """본문을 검사하지 않고 그대로 넣는다. 깨진 작업을 시험할 때 쓴다.
+
+    Args:
+        body: 메시지 본문.
+        message_id: 메시지 id. None이면 message_id 없이 넣는다.
+
+    Raises:
+        RuntimeError: 큐로 가지 못했거나 RabbitMQ가 받지 않았을 때.
+        TimeoutError: 10초 안에 발행 확인이 오지 않았을 때.
+    """
     mq = connect()
     try:
         channel = mq.channel()
@@ -55,7 +70,7 @@ def publish(kind: str, message_id: str | None = None) -> str:
         channel.basic_publish(
             topology.EXCHANGE,
             topology.ROUTING_KEY,
-            json.dumps({"kind": kind}).encode(),
+            body,
             pika.BasicProperties(
                 message_id=message_id,
                 content_type="application/json",
@@ -70,7 +85,6 @@ def publish(kind: str, message_id: str | None = None) -> str:
             raise RuntimeError(f"발행 실패: {result}")
     finally:
         mq.close()
-    return message_id
 
 
 if __name__ == "__main__":
