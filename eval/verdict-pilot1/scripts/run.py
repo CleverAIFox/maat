@@ -3,7 +3,7 @@
     python3 -I run.py <eval/verdict-pilot1> <.bench/verdict-pilot1>            # 전체
     python3 -I run.py <eval/verdict-pilot1> <.bench/verdict-pilot1> --smoke <일련번호> [--configs a,b]  # 사건 하나 시범
 
-- 결과: <bench>/results.jsonl(회차마다 한 줄, 끝나는 즉시 fsync), 답 전문: <bench>/text/, 진행률: <bench>/progress.txt(5초마다).
+- 결과: <bench>/results.jsonl(회차마다 한 줄, 끝나는 즉시 fsync), 답 전문: <bench>/text/(시범은 <bench>/smoke-text/), 진행률: <bench>/progress.txt(5초마다).
 - 다시 띄우면 results.jsonl에 있는 회차는 건너뛴다.
 - 모델은 한 번에 하나만 올린다. 모델을 바꿀 때 앞 모델을 내린다(keep_alive 0).
 - 순서: 모델마다 1차(설정 둘 × 20건 × 3번, 외웠는지 확인 20건 × 1번) → 1차 맞힌 수가 13~15건인 설정만 2차.
@@ -237,10 +237,12 @@ def fmt(sec):
 
 def main(data, bench, *rest):
     data, bench = Path(data), Path(bench)
-    (bench / "text").mkdir(parents=True, exist_ok=True)
     cases = json.loads(Path(data / "cases.json").read_text(encoding="utf-8"))
     gold = json.loads(Path(data / "gold.json").read_text(encoding="utf-8"))
     smoke = rest[rest.index("--smoke") + 1] if "--smoke" in rest else None
+    # 시범 답은 채점 답과 이름이 같아도 섞이지 않게 다른 폴더에 둔다.
+    text_dir = bench / ("smoke-text" if smoke else "text")
+    text_dir.mkdir(parents=True, exist_ok=True)
     res_path = bench / ("smoke.jsonl" if smoke else "results.jsonl")
     # 같은 결과 파일에 두 실행이 함께 쓰지 않게 막는다. 살아 있는 pid가 적혀 있으면 끝낸다.
     pid_file = bench / ("smoke.pid" if smoke else "run.pid")
@@ -354,8 +356,8 @@ def main(data, bench, *rest):
                 else "읽을 수 없음"
             )
             fname = f"{cname}/{kind}-{cid}-{rep}.txt"
-            (bench / "text" / cname).mkdir(exist_ok=True)
-            (bench / "text" / fname).write_text(
+            (text_dir / cname).mkdir(exist_ok=True)
+            (text_dir / fname).write_text(
                 f"### thinking\n{thinking}\n\n### answer\n{text}\n", encoding="utf-8"
             )
             pe = final.get("prompt_eval_count")
