@@ -1,7 +1,8 @@
 """조례 무효확인 계열 대법원 판결을 모두 받아 저장하고 1차 EDA를 출력한다.
 
-    cd data/prec
-    LAW_OC="$(security find-generic-password -a "$USER" -s law-oc -w)" python3 ../../scripts/prec_eda.py
+    just secret run sh -c 'cd data/prec && python3 ../../scripts/prec_eda.py'
+
+인증값은 키체인 항목 law-oc에 두고(secrets.txt), just secret run이 LAW_OC로 넘긴다.
 
 저장: list.json(목록, 검색어별 합집합), cases.csv(라벨링 표), bodies/<판례일련번호>.json(본문). 이미 받은 본문은 다시 받지 않는다.
 인증키는 환경 변수로만 받고 파일·출력에 남기지 않는다.
