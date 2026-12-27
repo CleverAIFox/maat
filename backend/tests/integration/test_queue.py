@@ -8,13 +8,15 @@ import os
 import subprocess
 import time
 import urllib.request
+import uuid
 
 import psycopg
 import pytest
 
 from maat.adapters import db
 from maat.entry.worker import topology
-from maat.entry.worker.publish import publish
+from maat.entry.worker.connection import connect
+from maat.entry.worker.publish import publish, publish_body
 
 from .conftest import Consumer, dlq_get, queue_depth, saved_count
 
@@ -148,3 +150,94 @@ def test_ports_open_only_on_local_mac() -> None:
     ]
     assert ports
     assert {p["host_ip"] for p in ports} == {"127.0.0.1"}
+
+
+# 소비자 오류 처리(#70). 오류는 세 갈래다(ADR-0006).
+# 일시 오류는 위 test_three_failures_go_to_dlq가 본다.
+
+
+def drop_engine_db_sessions() -> int:
+    """판정 엔진 계정의 다른 DB 연결을 모두 끊는다. 끊은 수를 돌려준다.
+
+    같은 계정의 연결은 관리 권한 없이 끊을 수 있다.
+    """
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+            " WHERE usename = current_user AND pid <> pg_backend_pid()"
+        ).fetchall()
+    return len(rows)
+
+
+def test_db_lost_mid_job_stops_consumer_and_next_one_saves_once(
+    consumers: list[Consumer],
+) -> None:
+    consumers.append(first := Consumer(MAAT_SLOW_SECONDS="3"))
+    mid = publish("slow")
+    first.wait_for("received", mid)
+    assert drop_engine_db_sessions() >= 1
+    assert first.wait_exit() != 0, "알 수 없는 오류인데 소비자가 끝나지 않았다"
+    assert "crashed" in first.events(mid)
+    assert "acked" not in first.events(mid)
+    consumers.append(second := Consumer())
+    again = second.wait_for("received", mid, timeout=30)
+    assert again["delivery_count"] == 1
+    second.wait_for("acked", mid)
+    assert saved_count(mid) == 1
+    assert queue_depth() == 0
+
+
+BROKEN_JOBS = {
+    "JSON이 깨짐": b"{not json",
+    "객체가 아님": b"[1, 2]",
+    "kind가 없음": b'{"what": "ok"}',
+    "모르는 kind": b'{"kind": "nope"}',
+}
+
+
+def test_broken_jobs_go_to_dlq_and_consumer_keeps_going(
+    consumers: list[Consumer],
+) -> None:
+    ids = {name: str(uuid.uuid4()) for name in BROKEN_JOBS}
+    for name, body in BROKEN_JOBS.items():
+        publish_body(body, ids[name])
+    publish_body(b'{"kind": "ok"}', None)  # message_id가 없음
+    after = publish("ok")
+    consumers.append(c := Consumer())
+    c.wait_for("acked", after)
+    for mid in [*ids.values(), None]:
+        assert c.events(mid) == ["rejected"], mid
+        headers = dlq_get(mid)
+        assert headers is not None, f"DLQ에 없다: {mid}"
+        assert headers["x-first-death-reason"] == "rejected"
+        # 다시 넣지 않았다. 거부도 delivery-count를 1 올리므로 acquired-count를 본다.
+        assert headers["x-acquired-count"] == 1
+    assert c.proc.poll() is None
+    assert queue_depth() == 0
+
+
+def test_channel_closed_alone_stops_consumer(consumers: list[Consumer]) -> None:
+    # 없는 배달 번호로 ack하면 RabbitMQ가 연결은 두고 채널만 닫는다
+    # (PRECONDITION_FAILED).
+    consumers.append(c := Consumer())
+    mid = publish("bad_ack")
+    c.wait_for("received", mid)
+    assert c.wait_exit() != 0, "채널이 닫혔는데 소비자가 끝나지 않았다"
+    assert [r for r in c.seen if r["event"] == "channel_closed"]
+    assert not [r for r in c.seen if r["event"] == "connection_closed"]
+
+
+def test_consumer_cancelled_by_broker_stops_consumer(
+    consumers: list[Consumer],
+) -> None:
+    # 큐를 지우면 RabbitMQ가 소비자를 취소한다(Basic.Cancel).
+    # 2시간 소비자 시간 초과도 소비자 취소다(ADR-0006).
+    consumers.append(c := Consumer())
+    c.wait_for("ready", None)
+    mq = connect()
+    try:
+        mq.channel().queue_delete(topology.QUEUE)
+    finally:
+        mq.close()
+    assert c.wait_exit() != 0, "소비가 취소됐는데 소비자가 끝나지 않았다"
+    assert [r for r in c.seen if r["event"] == "consumer_cancelled"]

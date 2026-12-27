@@ -20,7 +20,9 @@ services:
       - pgdata:/var/lib/postgresql
       - ./backend/db/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "maat"]
+      # 소켓이 아니라 TCP로 본다. 처음 켤 때 이미지가 init 스크립트를 돌리려고 소켓만 여는
+      # 준비용 서버를 잠깐 띄우므로, 소켓으로 보면 준비가 끝난 것으로 잘못 본다(#70).
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "maat"]
       interval: 2s
       retries: 30
 

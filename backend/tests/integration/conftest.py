@@ -56,7 +56,7 @@ class Consumer:
             self.lines.put(rec)
 
     def wait_for(
-        self, event: str, message_id: str, timeout: float = 60
+        self, event: str, message_id: str | None, timeout: float = 60
     ) -> dict[str, Any]:
         end = time.monotonic() + timeout
         while (left := end - time.monotonic()) > 0:
@@ -68,6 +68,21 @@ class Consumer:
                 rec["at"] = time.monotonic()
                 return rec
         raise TimeoutError(f"{event} {message_id}를 {timeout}초 안에 못 봤다")
+
+    def wait_exit(self, timeout: float = 30) -> int:
+        """소비자가 스스로 끝나기를 기다려 종료 코드를 돌려준다."""
+        try:
+            return self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(f"소비자가 {timeout}초 안에 끝나지 않았다") from None
+
+    def events(self, message_id: str | None) -> list[str]:
+        """이 메시지에 대해 본 기록 줄의 event를 차례로 돌려준다."""
+        return [
+            r["event"]
+            for r in self.seen
+            if "message_id" in r and r["message_id"] == message_id
+        ]
 
     def kill(self) -> None:
         self.proc.kill()
