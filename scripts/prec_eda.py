@@ -1,10 +1,12 @@
 """조례 무효확인 계열 대법원 판결을 모두 받아 저장하고 1차 EDA를 출력한다.
 
-    just secret run sh -c 'cd data/prec && python3 ../../scripts/prec_eda.py'
+    just prec [폴더]        # 기본 data/prec. 안에서는 just secret run python3 scripts/prec_eda.py <폴더>
 
 인증값은 키체인 항목 law-oc에 두고(secrets.txt), just secret run이 LAW_OC로 넘긴다.
 
-저장: list.json(목록, 검색어별 합집합), cases.csv(라벨링 표), bodies/<판례일련번호>.json(본문). 이미 받은 본문은 다시 받지 않는다.
+순서: 1 목록 2 링크 제거(OC 키 섞임 방지) 3 본문(받은 건 건너뜀) 4 인사이트 숫자 5 라벨링 표.
+저장(<폴더> 안): list.json(목록, 검색어별 합집합), bodies/<판례일련번호>.json(본문),
+insights.json(EDA 숫자), cases.csv(라벨링 표).
 인증키는 환경 변수로만 받고 파일·출력에 남기지 않는다.
 """
 
@@ -57,8 +59,17 @@ def scrub_existing() -> None:
                 print(f"링크 제거: {f}")
 
 
+def hide(text: str, params: dict[str, str]) -> str:
+    """출력할 글에서 OC 인증값을 가린다."""
+    oc = params.get("OC")
+    return text.replace(oc, "***") if oc else text
+
+
 def get(path: str, params: dict[str, str]) -> dict:
-    """법제처 API GET. 일시적 실패는 지수 백오프와 지터로 최대 3번 다시 시도한다."""
+    """법제처 API GET. 일시적 실패는 지수 백오프와 지터로 최대 3번 다시 시도한다.
+
+    오류 글은 OC 인증값을 가려 내보낸다.
+    """
     url = f"{BASE}/{path}?" + urllib.parse.urlencode(params)
     for attempt in range(4):
         try:
@@ -66,19 +77,21 @@ def get(path: str, params: dict[str, str]) -> dict:
                 text = res.read().decode("utf-8")
             data = json.loads(text)
             if "result" in data and "msg" in data:
-                sys.exit(f"API 오류: {data['result']} {data['msg']}")
+                sys.exit(hide(f"API 오류: {data['result']} {data['msg']}", params))
             return data
         except json.JSONDecodeError:
-            sys.exit("JSON이 아닌 응답(미신청 항목이거나 인증 문제): " + text[:200])
+            sys.exit(hide("JSON이 아닌 응답(미신청 항목이거나 인증 문제): " + text[:200], params))
         except (urllib.error.URLError, TimeoutError) as exc:
             if attempt == 3:
-                raise
+                sys.exit(hide(f"요청 실패: {exc}", params))
             time.sleep(random.uniform(0, min(30, 2**attempt)))
-            print(f"재시도 {attempt + 1}: {exc}", file=sys.stderr)
+            print(hide(f"재시도 {attempt + 1}: {exc}", params), file=sys.stderr)
     raise RuntimeError("도달하지 않음")
 
 
 def main() -> None:
+    """<폴더>(기본 현재 폴더)에서 받고 저장한다."""
+    os.chdir(sys.argv[1] if len(sys.argv) > 1 else ".")
     scrub_existing()
     oc = os.environ.get("LAW_OC")
     if not oc:
@@ -147,12 +160,14 @@ def main() -> None:
         print(f"  {code}: {n}")
     print(f"  어느 표현에도 안 걸림: {len(none)}건 {none[:10]}")
     refs = collections.Counter()
+    # 「가.」「가.나.」 같은 판시사항 번호를 법령 이름에서 뗀다
+    mark = re.compile(r"^\s*(?:[가-하]\.\s*)+")
     pat = re.compile(r"\s*(구\s*)?((?!제\d)[^\s(]+(?:\s(?!제\d)[^\s(]+)*?)\s*(\([^)]*\))?\s*제\d")
     for b in bodies:
         names, prev = set(), ""  # 한 판결 안에서 같은 법령은 한 번만 센다
         raw = re.sub(r"\[\d+\]", "/", (b.get("참조조문") or "").replace("<br/>", "/"))
         for part in re.split(r"[/,]", raw):
-            m = pat.match(part)
+            m = pat.match(mark.sub("", part))
             if not m:
                 continue
             name = m.group(2).replace(" ", "")
@@ -165,6 +180,22 @@ def main() -> None:
     print("\n참조 법령 상위 20(판결 수 기준):")
     for name, n in refs.most_common(20):
         print(f"  {n:3d} {name}")
+
+    insights = {
+        "판결 수": len(rows),
+        "본문 수": len(bodies),
+        "사건번호가 겹치는 것": dup,
+        "연도": dict(sorted(collections.Counter(r.get("선고일자", "")[:4] for r in rows).items())),
+        "법원": dict(collections.Counter(r.get("법원명") for r in rows)),
+        "경로": dict(collections.Counter(
+            "지방자치법 소송(대법원 단심)" if "추" in (b.get("사건번호") or "") else "항고소송" for b in bodies)),
+        "비어 있는 필드": dict(missing),
+        "유형 코드 후보": dict(hits.most_common()),
+        "어느 표현에도 안 걸림": len(none),
+        "참조 법령 상위 20": dict(refs.most_common(20)),
+    }
+    Path("insights.json").write_text(json.dumps(insights, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    print("\n인사이트 숫자: insights.json")
 
     # 금 기준(gold set) 라벨링용 표: label 열은 사람이 채운다
     with open("cases.csv", "w", encoding="utf-8-sig", newline="") as fh:
