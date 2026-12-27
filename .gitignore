@@ -4,3 +4,4 @@
 !.env.example
 .tmp/
 __pycache__/
+.bench/
