@@ -242,6 +242,19 @@ def main(data, bench, *rest):
     gold = json.loads(Path(data / "gold.json").read_text(encoding="utf-8"))
     smoke = rest[rest.index("--smoke") + 1] if "--smoke" in rest else None
     res_path = bench / ("smoke.jsonl" if smoke else "results.jsonl")
+    # 같은 결과 파일에 두 실행이 함께 쓰지 않게 막는다. 살아 있는 pid가 적혀 있으면 끝낸다.
+    pid_file = bench / ("smoke.pid" if smoke else "run.pid")
+    if pid_file.exists():
+        try:
+            other = int(pid_file.read_text().strip())
+            os.kill(other, 0)
+        except (ValueError, ProcessLookupError):
+            pass
+        else:
+            sys.exit(
+                f"이미 도는 실행이 있다(pid {other}, {pid_file}). 그것이 끝난 뒤 다시 띄운다."
+            )
+    pid_file.write_text(str(os.getpid()))
     log_path = bench / "run.log"
     done = set()
     if res_path.exists():
