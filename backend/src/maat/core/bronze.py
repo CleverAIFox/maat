@@ -31,6 +31,14 @@ class SourceError(Exception):
     """다시 해도 안 되는 출처 오류. 저장하지 않는다."""
 
 
+class NotFound(SourceError):
+    """출처가 그런 것이 없다고 답했다(없는 판례 등). 장애가 아니다."""
+
+
+class Unavailable(Exception):  # noqa: N818
+    """출처 장애. 다시 해 볼 만하다. 없다는 뜻이 아니다."""
+
+
 @dataclass(frozen=True)
 class Request:
     """근거 출처에 보내는 요청 하나.
