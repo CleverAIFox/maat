@@ -11,12 +11,14 @@ import random
 import time
 from collections.abc import Callable
 
+from maat.core.bronze import Unavailable
+
 ATTEMPTS = 3
 BASE_SECONDS = 1.0
 CAP_SECONDS = 30.0
 
 
-class TransientError(Exception):
+class TransientError(Unavailable):
     """다시 해 볼 만한 일시 오류(시간 초과, 연결 끊김, 429 등)."""
 
 

@@ -29,6 +29,10 @@ just secret run uv run --directory backend python -m maat.entry.collect preceden
 - 조례의 판은 자치법규일련번호가, 상위법 조문의 판은 기준일이 정한다(ADR-0007).
 - 판례는 law-mcp가 판결문을 잘라 주므로 Open API로 받는다. 뒤에 판단 기준을 뽑는 데 쓴다.
 
+## 인용 검증(#85)
+
+`maat.core.citations.verify`가 판정자가 댄 법령 조문·조례 조문·판례를 원문으로 확인하고, `decide`가 하나라도 없으면 보류(근거를 지어냄, 다음 단계 L2→L3), 출처 장애로 확인하지 못했으면 보류(자료 빠짐)로 바꾼다(vault 「maat 판단 보류와 재시도 정책」 2-1·4절). 법령 문구는 판정 기준일의 판과 견준다. 받은 원응답은 브론즈에 남는다.
+
 ## 재전달 규칙
 
 `src/maat/entry/worker/topology.py`의 머리 주석에 있다(ADR-0006).

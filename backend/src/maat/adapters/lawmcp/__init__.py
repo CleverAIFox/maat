@@ -15,11 +15,14 @@ from typing import Any
 
 import httpx
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from mcp.shared.exceptions import McpError
 
 from maat.adapters.call import TransientError, call
-from maat.core.bronze import LAW_MCP, Request, SourceError, scrub
+from maat.core.bronze import LAW_MCP, NotFound, Request, SourceError, scrub
 
 URL = "https://www.law.go.kr/lawmcp"
+# law-mcp가 「찾지 못했다」(없는 판례 등)에 쓰는 JSON-RPC 오류 번호(2026-12-28 관찰).
+NOT_FOUND = -32001
 TIMEOUT = timedelta(seconds=60)
 
 
@@ -33,6 +36,15 @@ def _transient(exc: BaseException) -> bool:
     if isinstance(exc, (httpx.TransportError, TimeoutError)):
         return True
     return exc.__cause__ is not None and _transient(exc.__cause__)
+
+
+def _not_found(exc: BaseException) -> str | None:
+    """예외(묶음 안까지)가 law-mcp의 「찾지 못했다」이면 그 글을 돌려준다."""
+    if isinstance(exc, BaseExceptionGroup):
+        return next((m for e in exc.exceptions if (m := _not_found(e))), None)
+    if isinstance(exc, McpError) and exc.error.code == NOT_FOUND:
+        return exc.error.message
+    return None
 
 
 class LawMcp:
@@ -52,6 +64,9 @@ class LawMcp:
         try:
             return asyncio.run(self._call(req))
         except Exception as exc:
+            missing = _not_found(exc)
+            if missing:
+                raise NotFound(f"law-mcp {req.op}: {missing}") from None
             if _transient(exc):
                 raise TransientError(f"law-mcp {req.op}: {type(exc).__name__}") from exc
             raise
