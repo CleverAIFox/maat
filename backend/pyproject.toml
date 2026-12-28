@@ -20,6 +20,47 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "import-linter>=2.18",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
 ]
+
+# 경계 시험(ADR-0015 결정 9). just check가 돌린다.
+[tool.importlinter]
+root_package = "maat"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "core는 흐름·어댑터·입구·바깥 프레임워크를 import하지 않는다"
+type = "forbidden"
+source_modules = ["maat.core"]
+forbidden_modules = [
+    # maat.flow는 아직 없어 넣지 못한다(없는 모듈이면 lint-imports가 멈춘다). 만들 때 넣는다.
+    "maat.adapters",
+    "maat.entry",
+    "maat.wiring",
+    "fastapi",
+    "langchain",
+    "langchain_core",
+    "langchain_mcp_adapters",
+    "langgraph",
+    "psycopg",
+    "mcp",
+    "pika",
+    "httpx",
+]
+
+[[tool.importlinter.contracts]]
+name = "입구는 어댑터를 바로 import하지 않는다(wiring을 거친다)"
+type = "forbidden"
+# maat.flow를 만들면 source_modules에 더한다.
+source_modules = ["maat.entry"]
+forbidden_modules = ["maat.adapters"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "재시도 라이브러리는 adapters.call만 import한다"
+type = "forbidden"
+source_modules = ["maat"]
+forbidden_modules = ["tenacity", "backoff", "stamina", "retrying"]
+# adapters/call.py는 재시도를 손으로 짰다. 라이브러리를 쓰게 되면 그 줄만 ignore_imports로 연다.

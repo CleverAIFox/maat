@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from maat.adapters import db
+from maat.adapters.call import TransientError, call
 from maat.core.bronze import LAW_API, LAW_MCP, Request, SourceError
+
+# 입구(entry)가 어댑터를 바로 import하지 않게 여기서 건넨다(ADR-0015 결정 9).
+__all__ = ["Sources", "TransientError", "bronze_store", "call", "db", "sources"]
 
 
 class Sources:
@@ -35,7 +40,6 @@ def sources() -> Sources:
 
 def bronze_store():
     """PostgreSQL 브론즈 저장소. 표가 없으면 만든다. 계정은 MAAT_DB_* 환경 변수."""
-    from maat.adapters import db
     from maat.adapters.db.bronze import PgBronzeStore
 
     store = PgBronzeStore(db.connect())
