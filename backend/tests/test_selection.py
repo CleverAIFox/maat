@@ -1,0 +1,152 @@
+"""엔진 2 조문 고르기(#84) 단위 시험. 출처는 가짜다."""
+
+from __future__ import annotations
+
+from maat.core.selection import (
+    Article,
+    Card,
+    Missing,
+    Ref,
+    aliases,
+    collect,
+    find_links,
+    select,
+)
+
+ORDINANCE = "시험 조례"
+LAW = "주차장법"
+
+
+class FakeLaw:
+    """조문 몇 개만 가진 출처. 부른 횟수를 센다."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.arts = {
+            (LAW, "제9조"): Article(
+                Ref(LAW, "제9조"),
+                "노상주차장의 주차요금 징수 등",
+                "① 주차요금을 받을 수 있다.\n"
+                "③ 제8조의2제1항 각 호에 해당하는 경우 가산금을 받는다.",
+            ),
+            (LAW, "제8조의2"): Article(
+                Ref(LAW, "제8조의2"),
+                "주차행위 제한",
+                "「도로교통법」 제2조제22호에 따른 긴급자동차는 제외한다.",
+            ),
+            ("도로교통법", "제2조"): Article(
+                Ref("도로교통법", "제2조"), "정의", '22. "긴급자동차"란 …'
+            ),
+            (LAW, "제17조"): Article(
+                Ref(LAW, "제17조"),
+                "노외주차장의 관리",
+                "정당한 사유 없이 거절하지 못한다.",
+            ),
+            ("대한민국헌법", "제117조"): Article(
+                Ref("대한민국헌법", "제117조"), "", "법령의 범위안에서", "헌법"
+            ),
+            ("지방자치법", "제28조"): Article(
+                Ref("지방자치법", "제28조"), "조례", "법령의 범위에서"
+            ),
+        }
+
+    def article(self, law: str, no: str, as_of: str) -> Article:
+        self.calls.append((law, no))
+        if (law, no) not in self.arts:
+            raise Missing("조문 찾지 못함")
+        return self.arts[(law, no)]
+
+    def titles(self, law: str, as_of: str) -> dict[str, str]:
+        if law == "지방자치법":
+            return {"목적": "제1조", "조례": "제28조"}
+        raise Missing("법령 이름 특정 안 됨")
+
+
+def start(text: str) -> Article:
+    return Article(Ref(ORDINANCE, "제6조"), "", text, "조례")
+
+
+def test_aliases_and_relative_names() -> None:
+    text = (
+        '「주차장법」(이하 "법"이라 한다) 제3조제1항과 같은 법 시행령 제2조, '
+        "법 제9조제3항에 따른다. 제4조를 본다."
+    )
+    al = aliases(text)
+    assert al == {"법": LAW}
+    got = [
+        (d.label() if d else None, k, p)
+        for d, k, _, p in find_links(text, ORDINANCE, al)
+    ]
+    assert ("주차장법 제3조", "인용", "제1항") in got
+    assert ("주차장법 시행령 제2조", "인용", "") in got
+    assert ("주차장법 제9조", "인용", "제3항") in got
+    # 조례 안의 다른 조(제4조)는 따라가지 않는다.
+    assert all(g[0] != f"{ORDINANCE} 제4조" for g in got)
+
+
+def test_unknown_short_name_is_not_guessed() -> None:
+    got = find_links("법 제160조에 따라", "조례안", {})
+    assert got[0][0] is None and got[0][1] == "이름 특정 안 됨"
+
+
+def test_follow_links_with_hop_limit_and_definition() -> None:
+    src = FakeLaw()
+    al = {"법": LAW}
+    g1 = collect(src, start("법 제9조제3항에 따른 가산금"), "20261224", al, max_hops=1)
+    assert set(g1.nodes) == {Ref(ORDINANCE, "제6조"), Ref(LAW, "제9조")}
+    assert [e.dst for e in g1.untraced] == [Ref(LAW, "제8조의2")]
+    g = collect(src, start("법 제9조제3항에 따른 가산금"), "20261224", al)
+    assert Ref("도로교통법", "제2조") in g.nodes
+    defs = [e for e in g.edges if e.kind == "정의"]
+    assert [e.dst for e in defs] == [Ref("도로교통법", "제2조")]
+
+
+def test_missing_is_kept_with_reason() -> None:
+    g = collect(FakeLaw(), start("법 제99조에 따라"), "20261224", {"법": LAW})
+    assert g.missing == {Ref(LAW, "제99조"): "조문 찾지 못함"}
+
+
+def test_conformity_does_not_count_as_hop() -> None:
+    src = FakeLaw()
+    src.arts[(LAW, "제19조")] = Article(
+        Ref(LAW, "제19조"), "부설주차장", "제17조를 준용한다."
+    )
+    g = collect(src, start("법 제19조에 따른"), "20261224", {"법": LAW}, max_hops=1)
+    assert Ref(LAW, "제17조") in g.nodes
+    assert any(e.kind == "준용" for e in g.edges)
+
+
+def test_select_adds_base_by_title_and_is_deterministic() -> None:
+    src = FakeLaw()
+    g = collect(src, start("법 제9조제3항에 따른 가산금"), "20261224", {"법": LAW})
+    s1 = select(src, g, "20261224")
+    s2 = select(
+        src,
+        collect(src, start("법 제9조제3항에 따른 가산금"), "20261224", {"법": LAW}),
+        "20261224",
+    )
+    assert s1.sha256 == s2.sha256
+    assert "기본" in s1.roles[Ref("지방자치법", "제28조")]
+    assert "기본" in s1.roles[Ref("대한민국헌법", "제117조")]
+    assert s1.linked_paras[Ref(LAW, "제9조")] == ["제3항"]
+    # 위계 차례: 헌법 → 법률 → 조례.
+    heads = [line for line in s1.text.splitlines() if line.startswith("### ")]
+    assert heads[0].startswith("### 대한민국헌법")
+    assert heads[-1].startswith(f"### {ORDINANCE}")
+
+
+def test_card_title_not_found_is_recorded() -> None:
+    src = FakeLaw()
+    g = collect(src, start("법 제9조"), "20261224", {"법": LAW})
+    s = select(
+        src, g, "20261224", (Card("견제와 균형", (("지방자치법", "없는 제목"),)),)
+    )
+    assert any("제목 찾지 못함" in w for w in s.missing.values())
+
+
+def test_listed_articles_keep_the_law() -> None:
+    text = (
+        "법 제10조의2제1항, 제17조제2항 및 제19조의3제2항에 따른 주차장. 제4조를 본다."
+    )
+    got = [d.label() for d, *_ in find_links(text, ORDINANCE, {"법": LAW}) if d]
+    assert got == ["주차장법 제10조의2", "주차장법 제17조", "주차장법 제19조의3"]
