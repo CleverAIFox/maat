@@ -32,11 +32,10 @@ import threading
 import time
 from typing import Any, cast
 
-from maat.adapters import db
-from maat.adapters.call import TransientError, call
 from maat.entry.worker import topology
 from maat.entry.worker.connection import connect
 from maat.entry.worker.publish import KINDS
+from maat.wiring import TransientError, call, db
 
 
 def log(event: str, **fields: object) -> None:
