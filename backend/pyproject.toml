@@ -5,6 +5,8 @@ description = "서울시 조례와 상위법령 사이의 불일치를 찾아 �
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
+    "httpx>=0.28",
+    "langchain-mcp-adapters>=0.3.2",
     "pika>=1.5.2",
     "psycopg[binary]>=3.3.11",
 ]
