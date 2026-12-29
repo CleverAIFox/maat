@@ -1,14 +1,20 @@
-"""엔진 2 조문 고르기를 잰다(#84 결정 댓글, 2026-12-28 사용자 승인).
+"""엔진 2 조문 고르기를 잰다(#84 결정 댓글 2026-12-28, 정리 댓글 2026-12-29, 사용자 승인).
 
     just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD"
+    just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD" --cards  # 카드 제안도 다시
     just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD" --check  # 회귀만
 
-결과는 eval/selection-pilot/의 practice.json, cards.json, pair-pilot2.json. 같은 요청은 브론즈에서 다시 읽는다.
+결과는 eval/selection-pilot/의 practice.json, source.json, pair-pilot2-쟁점경로.json(cards.json은 --cards일 때).
+같은 요청은 브론즈에서 다시 읽는다.
 
-1. 주된 측정(결정 1·2): 연습 40건의 조례안 발췌(첫 시험 입력의 「## 조례안」)에서 링크를 따라 고르고,
-   판결 참조조문(법령 조, 조례 제외) 가운데 고른 것에 든 비율을 잰다. 기준일은 의결일이다.
-   발췌에 상위법령 링크 문구가 없어 잴 수 없는 사건은 빼고 수를 적는다. 놓친 조문은 까닭을 나눈다.
-   최종 시험용 68건에는 돌리지 않는다.
+1. 주된 측정: 연습 40건의 조례안 발췌(첫 시험 입력의 「## 조례안」)에서 링크를 깊이 제한 없이 끝까지 따라
+   모으고(모은 것), 쟁점 경로만 고른다(고른 것). 판결 참조조문(법령 조, 조례 제외) 가운데 모은 것과 고른 것에
+   든 비율, 쓸데없는 조 수를 따로 잰다. 기준일은 의결일이다. 발췌에 상위법령 링크 문구가 없어 잴 수 없는 사건은
+   빼고 수를 적는다. 놓친 조문은 까닭을 나눈다. 최종 시험용 68건에는 돌리지 않는다.
+1-1. 조례 원문으로 다시 잼: 판결의 조례 이름으로 법제처 Open API 자치법규 연혁(nw=2)을 찾아, 같은 지자체·같은
+   이름의 판 가운데 공포일이 의결일 이후인 가장 이른 판을 받는다(새 조례안이면 제정 판, 개정 조례안이면 개정 판).
+   그 판의 조문 전부를 시작으로 같게 잰다. 유효 판결 사건만 받는다. 무효 판결을 받은 조례안은 효력이 없어
+   뒤의 판이 그 조례안이 아니기 때문이다. 받지 못한 사건은 까닭을 적는다.
 2. 카드 조문 제안(결정 4): 판시사항의 말로 사건마다 쟁점(카드)을 붙이고, 사건을 둘로 나눠(선고일 차례로 번갈아)
    한쪽의 참조조문에서 카드별로 자주 나온 조(법령과 조 제목)를 고르고 다른 쪽에서 잰다. 두 방향 모두 한다.
 3. 회귀 시험(결정 3): 시범 2판 여섯 단위를 2026-12-24 기준으로 골라 고른 조와 sha256을 적는다. 정답이 아니다.
@@ -23,9 +29,12 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from maat.core.bronze import LAW_API, Request, SourceError, fetch_once
 from maat.core.selection import (
+    CARDS,
     Article,
     Card,
+    GraphTooLarge,
     Ref,
     aliases,
     collect,
@@ -36,7 +45,6 @@ from maat.core.selection import (
 from maat.core.statute import LawArticles
 from maat.wiring import bronze_store, sources
 
-HOPS = (1, 2, None)
 MIN_CASES = 2
 MIN_SHARE = 0.3
 # 판시사항에 든 말로 쟁점(검사 카드, ADR-0009)을 붙인다. 한 사건에 여럿이 붙을 수 있다.
@@ -48,10 +56,6 @@ ISSUES = {
     "법의 일반원칙": r"평등|비례|신뢰보호|과잉금지",
     "절차": r"승인|협의|절차",
 }
-
-
-def hop_name(h):
-    return "제한 없음" if h is None else f"{h}홉"
 
 
 def load(name, path):
@@ -94,60 +98,183 @@ def matches(sel_refs, names, key):
     )
 
 
-def practice(repo, src, crit, cases, bodies, hops):
+def score(exp, sel, names, linked_laws):
+    """참조조문 exp 가운데 sel에 든 것, 놓친 것과 까닭, 쓸데없는 조."""
+    refs = [r for r in sel.articles if kind_law(r)]
+    miss = []
+    for key in exp:
+        if matches(refs, names, key):
+            continue
+        if any(nospace(r.law) == key[0] and r.no == key[1] for r in sel.missing):
+            why = "링크는 있으나 받지 못함"
+        elif any(r.no == key[1] and "이름 특정 안 됨" in w for r, w in sel.missing.items()):
+            why = "링크는 있으나 법령 이름을 맞추지 못함(줄임말·가린 이름·옛 법령)"
+        elif key[0] in linked_laws:
+            why = "같은 법령의 다른 조(링크 없음)"
+        else:
+            why = "시작 글에 그 법령의 링크 없음"
+        miss.append({"조문": " ".join(key), "까닭": why})
+    extra = [
+        r.label()
+        for r in refs
+        if not any(
+            r.no == no and (nospace(r.law) == law or law in {nospace(x) for x in names.get(r, ())})
+            for law, no in exp
+        )
+    ]
+    return len(exp) - len(miss), miss, sorted(extra), refs
+
+
+def kind_law(r):
+    return r.law not in ("조례안",) and "조례" not in r.law
+
+
+def one_case(src, start, as_of, al, exp, issue_cards):
+    try:
+        g = collect(src, start, as_of, al)
+    except GraphTooLarge as e:
+        return {"안전_정지": str(e)}
+    full = select(src, g, as_of, issue_cards, full=True)
+    s1 = select(src, g, as_of, issue_cards)
+    s2 = select(src, collect(src, start, as_of, al), as_of, issue_cards)
+    names = {r: a.names for r, a in full.articles.items()}
+    linked = {nospace(x) for r in full.articles for x in (r.law, *names.get(r, ()))}
+    hf, mf, ef, _ = score(exp, full, names, linked)
+    hs, ms, es, refs = score(exp, s1, names, linked)
+    return {
+        "기준일": as_of,
+        "카드": [c.name for c in issue_cards],
+        "참조조문": [" ".join(k) for k in exp],
+        "모은_노드": len(g.nodes) - 1,
+        "최대_깊이": max(g.depth.values()),
+        "모은것_맞힘": hf,
+        "모은것_쓸데없음": len(ef),
+        "고른것_맞힘": hs,
+        "고른것_쓸데없음": len(es),
+        "고른것_빠뜨림": ms,
+        "모은것_빠뜨림": mf,
+        "고름": sorted(r.label() + f" [{'·'.join(s1.roles[r])}]" for r in refs),
+        "고른것_쓸데없는_조": es,
+        "미수집(고른 길)": {r.label(): w for r, w in sorted(s1.missing.items())},
+        "미수집(모은 것) 수": len(g.missing),
+        "같은_입력": s1.sha256 == s2.sha256,
+        "sha256": s1.sha256,
+    }
+
+
+def summarize_cases(res, skipped, skipped_key):
+    ok = {k: v for k, v in res.items() if "안전_정지" not in v}
+    exp_n = sum(len(v["참조조문"]) for v in ok.values())
+    return {
+        "잰_사건": len(ok),
+        "안전_정지": sorted(k for k, v in res.items() if "안전_정지" in v),
+        skipped_key: skipped,
+        "참조조문": exp_n,
+        "모은것_맞힘": sum(v["모은것_맞힘"] for v in ok.values()),
+        "고른것_맞힘": sum(v["고른것_맞힘"] for v in ok.values()),
+        "모은_노드(조례 빼고)": sum(v["모은_노드"] for v in ok.values()),
+        "모은_노드_가장_큰_사건": max(((v["모은_노드"], k) for k, v in ok.items()), default=None),
+        "최대_깊이": max((v["최대_깊이"] for v in ok.values()), default=0),
+        "모은것_쓸데없음": sum(v["모은것_쓸데없음"] for v in ok.values()),
+        "고른것_쓸데없음": sum(v["고른것_쓸데없음"] for v in ok.values()),
+        "고른것_빠뜨림_까닭": dict(sorted(Counter(m["까닭"] for v in ok.values() for m in v["고른것_빠뜨림"]).items())),
+        "같은_입력": all(v["같은_입력"] for v in ok.values()),
+    }
+
+
+def issue_cards_of(body):
+    return tuple(CARDS[k] for k in labels(body) if k in CARDS)
+
+
+def practice(repo, src, crit, cases, bodies):
     out, skipped = {}, []
     for c in cases:
         text = excerpt(repo, c["id"])
         al = aliases(text)
         laws = [d for d, _k, _p, _q in find_links(text, "조례안", al) if d is not None]
-        exp = expected(crit, bodies[c["id"]])
         if not laws:
             skipped.append(c["id"])
             continue
         start = Article(Ref("조례안", c["id"]), "", text, "조례")
-        g = collect(src, start, c["의결일"], al, hops)
-        s1 = select(src, g, c["의결일"])
-        s2 = select(src, collect(src, start, c["의결일"], al, hops), c["의결일"])
-        names = {r: a.names for r, a in s1.articles.items()}
-        refs = [r for r in s1.articles if r.law != "조례안"]
-        linked_laws = {nospace(d.law) for d in laws} | {
-            nospace(x) for r in refs for x in (r.law, *names.get(r, ()))
-        }
-        miss = []
-        for key in exp:
-            if matches(refs, names, key):
-                continue
-            if any(nospace(r.law) == key[0] and r.no == key[1] for r in s1.missing):
-                why = "링크는 있으나 받지 못함"
-            elif any(r.no == key[1] and "이름 특정 안 됨" in w for r, w in s1.missing.items()):
-                why = "링크는 있으나 법령 이름을 맞추지 못함(줄임말·가린 이름·옛 법령)"
-            elif key[0] in linked_laws:
-                why = "같은 법령의 다른 조(링크 없음)"
-            else:
-                why = "발췌에 그 법령의 링크 없음"
-            miss.append({"조문": " ".join(key), "까닭": why})
-        hit = len(exp) - len(miss)
-        extra = [
-            r.label()
-            for r in refs
-            if not any(
-                r.no == no and (nospace(r.law) == law or law in {nospace(x) for x in names[r]})
-                for law, no in exp
-            )
+        exp = expected(crit, bodies[c["id"]])
+        out[c["id"]] = one_case(src, start, c["의결일"], al, exp, issue_cards_of(bodies[c["id"]]))
+        out[c["id"]]["발췌_링크"] = sorted({d.label() for d in laws})
+    return out, skipped
+
+
+ORD_NAME = re.compile(r"[「‘'](?P<n>(?:[가-힣]+(?:특별자치시|특별자치도|특별시|광역시|도|시|군|구)\s*)+[^」’']{2,60}?)[」’']")
+
+
+def base_name(name):
+    """조례안 이름에서 지금 조례 이름으로: 「… 조례 일부개정조례안」→「… 조례」, 「… 조례안」→「… 조례」."""
+    n = re.sub(r"\s+", " ", name).strip()
+    n = re.sub(r"\s*(?:중\s*)?(?:일부\s*)?개정\s*(?:조례)?안$", "", n)
+    n = re.sub(r"조례안$", "조례", n)
+    return n
+
+
+def region_of(defendant):
+    """「서울특별시 중구의회」→「중구」, 「수원시의회」→「수원시」, 「제주특별자치도의회」→「제주특별자치도」."""
+    d = re.sub(r"\s*의회$", "", defendant.strip())
+    return d.split()[-1] if d.split() else d
+
+
+def find_source(src_raw, store, c, body, gold):
+    """의결 뒤 처음 공포된 조례 판. (본문 응답, 기록) 또는 (None, 까닭).
+
+    무효 판결을 받은 조례안은 효력이 없어 그 뒤의 판이 그 조례안이 아니므로 받지 않는다.
+    새로 만든 조례안(「…조례안」)이면 제정 판만, 개정 조례안이면 개정 판만 받는다.
+    """
+    if gold[c["id"]] != "유효":
+        return None, "무효 판결: 공포된 원문이 그 조례안이 아님"
+    t = re.sub(r"<[^>]+>", " ", body.get("판례내용") or "")
+    region = region_of(c["피고"])
+    names = []
+    for m in ORD_NAME.finditer(t):
+        raw_name = m.group("n")
+        n = base_name(raw_name)
+        if "조례" in n and region.replace(" ", "") in n.replace(" ", "") and n not in [x for x, _ in names]:
+            names.append((n, bool(re.search(r"개정\s*(?:조례)?안$", raw_name.strip()))))
+    if not names:
+        return None, "판결에서 지자체가 든 조례 이름을 찾지 못함"
+    for name, amend in names[:3]:
+        try:
+            resp, _ = fetch_once(src_raw, store, Request(LAW_API, "ordin-list", {"query": name, "nw": "2", "display": "100"}))
+        except SourceError as e:
+            return None, f"연혁 목록을 받지 못함: {e}"
+        laws = (resp.get("OrdinSearch") or {}).get("law") or []
+        laws = laws if isinstance(laws, list) else [laws]
+        same = [
+            x for x in laws
+            if nospace(x.get("자치법규명")) == nospace(name)
+            and region.replace(" ", "") in (x.get("지자체기관명") or "").replace(" ", "")
+            and (x.get("공포일자") or "") >= c["의결일"]
+            and ((x.get("제개정구분명") or "") != "제정") == amend
         ]
-        out[c["id"]] = {
-            "기준일": c["의결일"],
-            "발췌_링크": sorted({d.label() for d in laws}),
-            "참조조문": [" ".join(k) for k in exp],
-            "고름": sorted(r.label() + f" [{'·'.join(s1.roles[r])}]" for r in refs),
-            "맞힘": hit,
-            "빠뜨림": miss,
-            "쓸데없음": sorted(extra),
-            "미수집": {r.label(): w for r, w in sorted(s1.missing.items())},
-            "미추적": len(g.untraced),
-            "같은_입력": s1.sha256 == s2.sha256,
-            "sha256": s1.sha256,
-        }
+        if same:
+            pick = min(same, key=lambda x: (x["공포일자"], x["자치법규일련번호"]))
+            body2, _ = fetch_once(src_raw, store, Request(LAW_API, "ordin", {"MST": pick["자치법규일련번호"]}))
+            return body2, {"이름": name, "MST": pick["자치법규일련번호"], "공포일자": pick["공포일자"], "제개정": pick.get("제개정구분명")}
+    return None, f"의결일({c['의결일']}) 뒤에 공포된 같은 이름·같은 제개정 구분의 판 없음: {names[0][0]}"
+
+
+def source_measure(repo, src, src_raw, store, crit, cases, bodies):
+    gold = json.loads((repo / "eval/verdict-pilot1/gold.json").read_text(encoding="utf-8"))
+    out, skipped = {}, {}
+    for c in cases:
+        body = bodies[c["id"]]
+        got, info = find_source(src_raw, store, c, body, gold)
+        if got is None:
+            skipped[c["id"]] = info
+            continue
+        ls = got.get("LawService") or {}
+        arts = (ls.get("조문") or {}).get("조") or []
+        arts = arts if isinstance(arts, list) else [arts]
+        text = "\n".join(a.get("조내용") or "" for a in arts if a.get("조문여부", "Y") == "Y")
+        al = aliases(text)
+        start = Article(Ref("조례안", c["id"]), "", text, "조례")
+        exp = expected(crit, body)
+        out[c["id"]] = {"원문": info, **one_case(src, start, c["의결일"], al, exp, issue_cards_of(body))}
     return out, skipped
 
 
@@ -216,7 +343,7 @@ def measure(fold, cards, src, crit, bodies):
     }
 
 
-def pair_units(src, store_src, hops):
+def pair_units(src, store_src):
     from maat.core.bronze import LAW_MCP, Request, fetch_once, payload
 
     src_raw, store = store_src
@@ -250,9 +377,13 @@ def pair_units(src, store_src, hops):
     out = {}
     for uid, (where, text) in units.items():
         start = Article(Ref(name, where), "", text, "조례")
-        g = collect(src, start, "20261224", al, hops)
+        try:
+            g = collect(src, start, "20261224", al)
+        except GraphTooLarge as e:
+            out[uid] = {"조례": where, "안전_정지": str(e), "sha256": None}
+            continue
         s1 = select(src, g, "20261224")
-        s2 = select(src, collect(src, start, "20261224", al, hops), "20261224")
+        s2 = select(src, collect(src, start, "20261224", al), "20261224")
         out[uid] = {
             "조례": where,
             "고름": sorted(
@@ -264,7 +395,8 @@ def pair_units(src, store_src, hops):
             ),
             "미수집": {r.label(): w for r, w in sorted(s1.missing.items())},
             "대상_특정_안_된_링크": sorted({f"{e.kind} 「{e.phrase}」" for e in s1.open_links}),
-            "미추적": len(g.untraced),
+            "모은_노드": len(g.nodes) - 1,
+            "최대_깊이": max(g.depth.values()),
             "같은_입력": s1.sha256 == s2.sha256,
             "sha256": s1.sha256,
         }
@@ -272,18 +404,15 @@ def pair_units(src, store_src, hops):
 
 
 def check(repo):
-    """회귀 시험: 시범 2판 여섯 단위를 다시 골라 커밋된 pair-pilot2.json의 sha256과 견준다. 다르면 끝 코드 1."""
+    """회귀 시험: 시범 2판 여섯 단위를 다시 골라 커밋된 pair-pilot2-쟁점경로.json의 sha256과 견준다. 다르면 끝 코드 1."""
     raw, store = sources(), bronze_store()
     src = LawArticles(raw, store)
-    old = json.loads((repo / "eval/selection-pilot/pair-pilot2.json").read_text(encoding="utf-8"))
+    old = json.loads((repo / "eval/selection-pilot/pair-pilot2-쟁점경로.json").read_text(encoding="utf-8"))
     bad = 0
-    for hops in HOPS:
-        new = pair_units(src, (raw, store), hops)
-        for k, v in new.items():
-            was = old[hop_name(hops)][k]["sha256"]
-            if v["sha256"] != was:
-                bad += 1
-                print(f"바뀜: {hop_name(hops)} {k} {was[:12]} → {v['sha256'][:12]}")
+    for k, v in pair_units(src, (raw, store)).items():
+        if v["sha256"] != old[k]["sha256"]:  # 안전 정지는 None끼리 견준다
+            bad += 1
+            print(f"바뀜: {k} {old[k]['sha256'][:12]} → {v['sha256'][:12]}")
     print("시범 2판 회귀:", "바뀐 것 없음" if not bad else f"{bad}곳 바뀜")
     return 1 if bad else 0
 
@@ -301,52 +430,43 @@ def main(repo, *rest):
         for c in cases
     }
     dest = repo / "eval/selection-pilot"
-    prac = {}
-    for hops in HOPS:
-        res, skipped = practice(repo, src, crit, cases, bodies, hops)
-        exp_n = sum(len(v["참조조문"]) for v in res.values())
-        hit_n = sum(v["맞힘"] for v in res.values())
-        reasons = Counter(m["까닭"] for v in res.values() for m in v["빠뜨림"])
-        summary = {
-            "잰_사건": len(res),
-            "뺀_사건(발췌에 상위법령 링크 없음)": skipped,
-            "참조조문": exp_n,
-            "맞힘": hit_n,
-            "빠뜨림_까닭": dict(sorted(reasons.items())),
-            "고른_조(조례 제외)": sum(len(v["고름"]) for v in res.values()),
-            "쓸데없음": sum(len(v["쓸데없음"]) for v in res.values()),
-            "노드_상한에_닿음": sum(1 for v in res.values() if any("노드 상한" in w for w in v["미수집"].values())),
-            "같은_입력": all(v["같은_입력"] for v in res.values()),
-        }
-        prac[hop_name(hops)] = {"요약": summary, "사건": res}
-        print("연습", hop_name(hops), json.dumps(summary, ensure_ascii=False))
-    (dest / "practice.json").write_text(json.dumps(prac, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    res, skipped = practice(repo, src, crit, cases, bodies)
+    summary = summarize_cases(res, skipped, "뺀_사건(발췌에 상위법령 링크 없음)")
+    print("발췌", json.dumps(summary, ensure_ascii=False))
+    (dest / "practice.json").write_text(
+        json.dumps({"요약": summary, "사건": res}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    )
+    res2, skipped2 = source_measure(repo, src, raw, store, crit, cases, bodies)
+    summary2 = summarize_cases(res2, sorted(skipped2), "원문을_받지_못한_사건")
+    summary2["받지_못한_까닭"] = dict(sorted(Counter(re.sub(r":.*", "", w) for w in skipped2.values()).items()))
+    print("원문", json.dumps(summary2, ensure_ascii=False))
+    (dest / "source.json").write_text(
+        json.dumps({"요약": summary2, "사건": res2, "받지_못함": skipped2}, ensure_ascii=False, indent=1) + "\n",
+        encoding="utf-8",
+    )
 
-    order = sorted(cases, key=lambda c: (c["선고일"], int(c["id"])))
-    folds = {"A": order[0::2], "B": order[1::2]}
-    card_out = {"쟁점_붙이기": {c["id"]: labels(bodies[c["id"]]) for c in order}, "방향": {}}
-    for pick, test in (("A", "B"), ("B", "A")):
-        cards = propose(folds[pick], repo, crit, bodies)
-        m = measure(folds[test], cards, src, crit, bodies)
-        card_out["방향"][f"{pick}로 고르고 {test}에서 잼"] = {
-            "고른_사건": [c["id"] for c in folds[pick]],
-            "잰_사건": [c["id"] for c in folds[test]],
-            "카드": cards,
-            "잰_결과": m,
-        }
-        print(f"카드 {pick}→{test}:", {k: v for k, v in m.items() if k != "사건"})
-    (dest / "cards.json").write_text(json.dumps(card_out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    if "--cards" in rest:
+        order = sorted(cases, key=lambda c: (c["선고일"], int(c["id"])))
+        folds = {"A": order[0::2], "B": order[1::2]}
+        card_out = {"쟁점_붙이기": {c["id"]: labels(bodies[c["id"]]) for c in order}, "방향": {}}
+        for pick, test in (("A", "B"), ("B", "A")):
+            cards = propose(folds[pick], repo, crit, bodies)
+            m = measure(folds[test], cards, src, crit, bodies)
+            card_out["방향"][f"{pick}로 고르고 {test}에서 잼"] = {
+                "고른_사건": [c["id"] for c in folds[pick]],
+                "잰_사건": [c["id"] for c in folds[test]],
+                "카드": cards,
+                "잰_결과": m,
+            }
+        (dest / "cards.json").write_text(json.dumps(card_out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
-    pair = {}
-    for hops in HOPS:
-        units = pair_units(src, (raw, store), hops)
-        if hops is None:
-            units = {k: {**v, "고름": f"{len(v['고름'])}개(목록 생략)"} for k, v in units.items()}
-        pair[hop_name(hops)] = units
-        for k, v in units.items():
-            n = v["고름"] if isinstance(v["고름"], str) else len(v["고름"])
-            print("시범2판", hop_name(hops), k, v["같은_입력"], n, v["sha256"][:12])
-    (dest / "pair-pilot2.json").write_text(json.dumps(pair, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    units = pair_units(src, (raw, store))
+    for k, v in units.items():
+        if v["sha256"] is None:
+            print("시범2판", k, v["안전_정지"])
+            continue
+        print("시범2판", k, v["같은_입력"], len(v["고름"]), v["모은_노드"], v["sha256"][:12])
+    (dest / "pair-pilot2-쟁점경로.json").write_text(json.dumps(units, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

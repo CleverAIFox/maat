@@ -5,6 +5,9 @@ from typing import Any
 
 import httpx
 import pytest
+from anyio import ClosedResourceError
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
 from maat.adapters import lawapi
 from maat.adapters.lawapi import LawApi
@@ -227,3 +230,29 @@ def test_lawmcp_transient_errors() -> None:
     assert _transient(httpx.ConnectError("x"))
     assert not _transient(ExceptionGroup("g", [bad]))
     assert not _transient(ValueError("x"))
+    upstream = McpError(
+        ErrorData(code=-32603, message="법제처 API 오류 — 잠시 후 다시 시도할 것.")
+    )
+    assert _transient(ExceptionGroup("g", [upstream]))
+    assert _transient(
+        ExceptionGroup("g", [ExceptionGroup("h", [ClosedResourceError()])])
+    )
+    assert not _transient(McpError(ErrorData(code=-32001, message="다시 시도")))
+
+
+def test_lawapi_ordinance_list_uses_search_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def ok(url: str, timeout: float) -> FakeHttp:
+        seen.append(url)
+        return FakeHttp(json.dumps({"OrdinSearch": {"totalCnt": "0"}}).encode())
+
+    monkeypatch.setattr(lawapi.urllib.request, "urlopen", ok)
+    LawApi(OC).fetch(Request(LAW_API, "ordin-list", {"query": "화천군", "nw": "2"}))
+    LawApi(OC).fetch(Request(LAW_API, "ordin", {"MST": "842499"}))
+    assert "/DRF/lawSearch.do?" in seen[0] and "target=ordin" in seen[0]
+    assert "/DRF/lawService.do?" in seen[1] and "MST=842499" in seen[1]
+    with pytest.raises(SourceError):
+        LawApi(OC).fetch(Request(LAW_API, "law", {"MST": "1"}))

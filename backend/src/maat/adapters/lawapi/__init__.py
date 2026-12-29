@@ -1,6 +1,10 @@
 """법제처 국가법령정보 공동활용 Open API를 부르는 근거 출처(ADR-0002 예비 경로, #83).
 
-지금은 판례 본문(target=prec)만 받는다. law-mcp는 판결문 전문을 잘라 주기 때문이다.
+받는 것:
+
+- 판례 본문(`prec`, target=prec). law-mcp는 판결문 전문을 잘라 주기 때문이다.
+- 자치법규 연혁 목록(`ordin-list`, lawSearch target=ordin, nw=2로 옛 판까지)과 그 판의
+  본문(`ordin`, lawService target=ordin, MST). law-mcp는 지금 판만 주기 때문이다(#84).
 
 OC 키는 환경 변수 LAW_OC로만 받는다(`just secret run`, secrets.txt의 law-oc). 요청
 인자와 원응답, 오류 글 어디에도 남기지 않는다. 원응답은 저장 전에 scrub을 거친다.
@@ -18,8 +22,13 @@ from typing import Any
 from maat.adapters.call import TransientError, call
 from maat.core.bronze import LAW_API, Request, SourceError, scrub
 
-BASE = "https://www.law.go.kr/DRF/lawService.do"
-TARGETS = {"prec"}
+ROOT = "https://www.law.go.kr/DRF/"
+# 요청 이름: (부를 곳, target)
+TARGETS = {
+    "prec": ("lawService.do", "prec"),
+    "ordin": ("lawService.do", "ordin"),
+    "ordin-list": ("lawSearch.do", "ordin"),
+}
 TIMEOUT_SECONDS = 30
 
 
@@ -30,8 +39,9 @@ class LawApi:
         self.oc = oc if oc is not None else os.environ.get("LAW_OC", "")
 
     def _once(self, req: Request) -> dict[str, Any]:
-        query = {**req.args, "target": req.op, "type": "JSON", "OC": self.oc}
-        url = f"{BASE}?{urllib.parse.urlencode(query)}"
+        path, target = TARGETS[req.op]
+        query = {**req.args, "target": target, "type": "JSON", "OC": self.oc}
+        url = f"{ROOT}{path}?{urllib.parse.urlencode(query)}"
         try:
             with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as res:
                 text = res.read().decode("utf-8")
