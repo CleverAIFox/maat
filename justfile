@@ -12,13 +12,14 @@ setup:
     mise install
     python3 scripts/keychain.py list
 
-# 커밋 전 검사 전체 실행. 도구별 지침 파일은 git이 추적하지 않는 것까지 찾고, justfile 틀어짐도 본다.
+# 커밋 전 검사 전체 실행. 도구별 지침 파일은 git이 추적하지 않는 것까지 찾고, justfile 틀어짐도 본다. import 계약([tool.importlinter])이 있으면 lint-imports도 돌린다.
 [group('매일')]
 check:
     pre-commit run --all-files
     python3 .claude/hooks/guard.py --scan .
     python3 scripts/skills.py --check
     python3 scripts/just_lint.py justfile
+    python3 scripts/import_contracts.py
 
 # 시험 전부(켠 언어 층마다의 check-*를 부른다)
 [group('매일')]
@@ -34,6 +35,35 @@ check-python:
 [group('매일')]
 ship msg evidence="":
     bash scripts/ship.sh "$@"
+
+# 스킬 6단계의 시험(docs/guides/skills.md). 예: just skill-trial run <스킬> / just skill-trial check <스킬>
+# 과제 3개를 스킬 없이 3번, 있이 3번 돌려 나아졌을 때만 「합친다」. 결과는 .agents/skills/<스킬>/trials.json
+[group('가끔')]
+skill-trial *args:
+    python3 scripts/skill_trial.py "$@"
+
+# 예: just close 12 "#15에서 끝냄". 칸마다 상태(했다 #PR 등)가 없으면 닫지 않는다
+# 이슈를 손으로 닫고, issue-checklist가 다시 열지 않았는지 실제 상태를 읽어 보인다
+[group('가끔')]
+close number note="":
+    python3 scripts/closes.py close "$@"
+
+# 키 값은 화면과 명령줄에 나오지 않는다. 키는 기기마다 한 번 넣으면 모든 저장소가 쓴다. 예: just agent-key ~/Downloads/cleverfox-agent.pem
+# 에이전트 App(CleverFox-Agent)의 비공개 키를 키체인에 넣고, 다시 읽어 맞으면 키 파일을 지운다(aind ADR-0017)
+[group('가끔')]
+agent-key path:
+    python3 scripts/agent_token.py store "$1"
+
+# 키체인의 키로 CleverFox-Agent 설치 토큰을 만들 수 있는지 본다(값은 안 보임)
+[group('가끔')]
+agent-check:
+    python3 scripts/agent_token.py check
+
+# 아직 켜지 않았다(aind#112 5단계). 켜면 GitHub에 쓰는 명령은 이것으로 돌린다. 예: just agent gh pr list
+# 명령 하나를 CleverFox-Agent의 한 시간짜리 설치 토큰(GH_TOKEN)으로 돌린다. 커밋 작성자도 App 계정이다
+[group('가끔')]
+agent *cmd:
+    python3 scripts/agent_token.py run "$@"
 
 # 비밀값: just secret list | set <이름> | run <명령...>. 목록은 secrets.txt, 값은 키체인
 [group('가끔')]
