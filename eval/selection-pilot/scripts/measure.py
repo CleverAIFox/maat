@@ -4,13 +4,14 @@
     just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD" --cards  # 카드 제안도 다시
     just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD" --check  # 회귀만
 
-결과는 eval/selection-pilot/의 practice.json, source.json, pair-pilot2-쟁점경로.json(cards.json은 --cards일 때).
+결과는 eval/selection-pilot/의 practice.json, source.json, pair-pilot2-길의-종류.json(cards.json은 --cards일 때).
 같은 요청은 브론즈에서 다시 읽는다.
 
-1. 주된 측정: 연습 40건의 조례안 발췌(첫 시험 입력의 「## 조례안」)에서 링크를 깊이 제한 없이 끝까지 따라
-   모으고(모은 것), 쟁점 경로만 고른다(고른 것). 판결 참조조문(법령 조, 조례 제외) 가운데 모은 것과 고른 것에
-   든 비율, 쓸데없는 조 수를 따로 잰다. 기준일은 의결일이다. 발췌에 상위법령 링크 문구가 없어 잴 수 없는 사건은
-   빼고 수를 적는다. 놓친 조문은 까닭을 나눈다. 최종 시험용 68건에는 돌리지 않는다.
+1. 주된 측정: 연습 40건의 조례안 발췌(첫 시험 입력의 「## 조례안」)에서 링크를 길의 종류로 걸러(ADR-0016) 끝까지
+   따라 모으고(모은 것), 쟁점 경로만 고른다(고른 것). 판결 참조조문(법령 조, 조례 제외) 가운데 모은 것과 고른 것에
+   든 비율, 쓸데없는 조 수, 멈춘 길 수, 부른 횟수를 잰다. 사건마다 앞 규칙(ADR-0008, 링크를 모두 따라감)의 값을
+   「전」에 함께 적는다. 기준일은 의결일이다. 발췌에 상위법령 링크 문구가 없어 잴 수 없는 사건은 빼고 수를 적는다.
+   놓친 조문은 까닭을 나눈다. 최종 시험용 68건에는 돌리지 않는다.
 1-1. 조례 원문으로 다시 잼: 판결의 조례 이름으로 법제처 Open API 자치법규 연혁(nw=2)을 찾아, 같은 지자체·같은
    이름의 판 가운데 공포일이 의결일 이후인 가장 이른 판을 받는다(새 조례안이면 제정 판, 개정 조례안이면 개정 판).
    그 판의 조문 전부를 시작으로 같게 잰다. 유효 판결 사건만 받는다. 무효 판결을 받은 조례안은 효력이 없어
@@ -18,6 +19,7 @@
 2. 카드 조문 제안(결정 4): 판시사항의 말로 사건마다 쟁점(카드)을 붙이고, 사건을 둘로 나눠(선고일 차례로 번갈아)
    한쪽의 참조조문에서 카드별로 자주 나온 조(법령과 조 제목)를 고르고 다른 쪽에서 잰다. 두 방향 모두 한다.
 3. 회귀 시험(결정 3): 시범 2판 여섯 단위를 2026-12-24 기준으로 골라 고른 조와 sha256을 적는다. 정답이 아니다.
+   --check는 앞 규칙과 견주지 않고 새 규칙의 sha256만 견준다.
 """
 
 from __future__ import annotations
@@ -129,11 +131,64 @@ def kind_law(r):
     return r.law not in ("조례안",) and "조례" not in r.law
 
 
-def one_case(src, start, as_of, al, exp, issue_cards):
+class Counting:
+    """조문 출처를 감싸 부른 횟수를 센다(브론즈에서 다시 읽은 것도 센다)."""
+
+    def __init__(self, src):
+        self.src, self.n = src, 0
+
+    def article(self, law, no, as_of):
+        self.n += 1
+        return self.src.article(law, no, as_of)
+
+    def titles(self, law, as_of):
+        self.n += 1
+        return self.src.titles(law, as_of)
+
+
+def run(src, start, as_of, al, follow):
+    """(그래프 또는 None, 부른 횟수, 안전 정지 문구)."""
+    c = Counting(src)
     try:
-        g = collect(src, start, as_of, al)
+        return collect(c, start, as_of, al, follow=follow), c.n, None
     except GraphTooLarge as e:
-        return {"안전_정지": str(e)}
+        return None, c.n, str(e)
+
+
+RANK_OF = {"헌법": 0, "법률": 1, "시행령": 2, "시행규칙": 3, "조례": 4}
+
+
+def chain_suspects(g):
+    """이름이 다른 위임 사슬을 다른 법령으로 끊었을 수 있는 멈춤: 위계가 더 낮은 법령으로 간 멈춤."""
+    from maat.core.selection import kind_of
+
+    return sorted(
+        {
+            f"{e.src.law} → {e.dst.law}"
+            for e in g.stopped
+            if RANK_OF.get(kind_of(e.dst.law), 9) > RANK_OF.get(kind_of(e.src.law), 9) and kind_of(e.dst.law) != "조례"
+        }
+    )
+
+
+def before(src, start, as_of, al, exp, issue_cards):
+    """앞 규칙(ADR-0008, 링크를 모두 따라감)으로 잰 값."""
+    g, n, stop = run(src, start, as_of, al, "전부")
+    if g is None:
+        return {"안전_정지": stop, "부른_횟수": n}
+    s1 = select(src, g, as_of, issue_cards)
+    full = select(src, g, as_of, issue_cards, full=True)
+    names = {r: a.names for r, a in full.articles.items()}
+    linked = {nospace(x) for r in full.articles for x in (r.law, *names.get(r, ()))}
+    hs, _ms, es, _ = score(exp, s1, names, linked)
+    return {"모은_노드": len(g.nodes) - 1, "고른것_맞힘": hs, "고른것_쓸데없음": len(es), "부른_횟수": n, "sha256": s1.sha256}
+
+
+def one_case(src, start, as_of, al, exp, issue_cards):
+    old = before(src, start, as_of, al, exp, issue_cards)
+    g, calls, stop = run(src, start, as_of, al, "경로")
+    if g is None:
+        return {"안전_정지": stop, "부른_횟수": calls, "전": old}
     full = select(src, g, as_of, issue_cards, full=True)
     s1 = select(src, g, as_of, issue_cards)
     s2 = select(src, collect(src, start, as_of, al), as_of, issue_cards)
@@ -159,6 +214,11 @@ def one_case(src, start, as_of, al, exp, issue_cards):
         "미수집(모은 것) 수": len(g.missing),
         "같은_입력": s1.sha256 == s2.sha256,
         "sha256": s1.sha256,
+        "부른_횟수": calls,
+        "멈춘_길": len(g.stopped),
+        "멈춘_길_목록": sorted(f"{e.src.label()} → {e.dst.label()} 「{e.phrase}」" for e in g.stopped),
+        "위임_사슬_의심": chain_suspects(g),
+        "전": old,
     }
 
 
@@ -179,6 +239,24 @@ def summarize_cases(res, skipped, skipped_key):
         "고른것_쓸데없음": sum(v["고른것_쓸데없음"] for v in ok.values()),
         "고른것_빠뜨림_까닭": dict(sorted(Counter(m["까닭"] for v in ok.values() for m in v["고른것_빠뜨림"]).items())),
         "같은_입력": all(v["같은_입력"] for v in ok.values()),
+        "멈춘_길": sum(v["멈춘_길"] for v in ok.values()),
+        "부른_횟수": sum(v["부른_횟수"] for v in res.values()),
+        "전": {
+            "안전_정지": sorted(k for k, v in res.items() if "안전_정지" in v["전"]),
+            "고른것_맞힘(둘_다_잰_사건)": sum(v["전"]["고른것_맞힘"] for v in ok.values() if "안전_정지" not in v["전"]),
+            "뒤_고른것_맞힘(둘_다_잰_사건)": sum(v["고른것_맞힘"] for v in ok.values() if "안전_정지" not in v["전"]),
+            "고른것_쓸데없음(둘_다_잰_사건)": sum(
+                v["전"]["고른것_쓸데없음"] for v in ok.values() if "안전_정지" not in v["전"]
+            ),
+            "뒤_고른것_쓸데없음(둘_다_잰_사건)": sum(
+                v["고른것_쓸데없음"] for v in ok.values() if "안전_정지" not in v["전"]
+            ),
+            "부른_횟수": sum(v["전"]["부른_횟수"] for v in res.values()),
+            "같은_입력인_사건": sorted(k for k, v in ok.items() if v["전"].get("sha256") == v["sha256"]),
+        },
+        "줄어든_사건": sorted(
+            k for k, v in ok.items() if "안전_정지" not in v["전"] and v["고른것_맞힘"] < v["전"]["고른것_맞힘"]
+        ),
     }
 
 
@@ -343,7 +421,7 @@ def measure(fold, cards, src, crit, bodies):
     }
 
 
-def pair_units(src, store_src):
+def pair_units(src, store_src, compare=True):
     from maat.core.bronze import LAW_MCP, Request, fetch_once, payload
 
     src_raw, store = store_src
@@ -377,10 +455,16 @@ def pair_units(src, store_src):
     out = {}
     for uid, (where, text) in units.items():
         start = Article(Ref(name, where), "", text, "조례")
-        try:
-            g = collect(src, start, "20261224", al)
-        except GraphTooLarge as e:
-            out[uid] = {"조례": where, "안전_정지": str(e), "sha256": None}
+        old_g, old_n, old_stop = run(src, start, "20261224", al, "전부") if compare else (None, 0, "견주지 않음")
+        old = {"부른_횟수": old_n}
+        if old_g is None:
+            old["안전_정지"] = old_stop
+        else:
+            old["모은_노드"] = len(old_g.nodes) - 1
+            old["sha256"] = select(src, old_g, "20261224").sha256
+        g, calls, stop = run(src, start, "20261224", al, "경로")
+        if g is None:
+            out[uid] = {"조례": where, "안전_정지": stop, "sha256": None, "부른_횟수": calls, "전": old}
             continue
         s1 = select(src, g, "20261224")
         s2 = select(src, collect(src, start, "20261224", al), "20261224")
@@ -399,17 +483,44 @@ def pair_units(src, store_src):
             "최대_깊이": max(g.depth.values()),
             "같은_입력": s1.sha256 == s2.sha256,
             "sha256": s1.sha256,
+            "부른_횟수": calls,
+            "멈춘_길": len(g.stopped),
+            "멈춘_길_목록": sorted(f"{e.src.label()} → {e.dst.label()} 「{e.phrase}」" for e in g.stopped),
+            "위임_사슬_의심": chain_suspects(g),
+            "전": old,
         }
     return out
 
 
+LIST_MAX = 300
+
+
+def compact(unit):
+    """회귀 기록을 읽을 만한 크기로: 300개가 넘는 고름은 법령별 수로, 멈춘 길은 늘 (법령 → 법령)별 수로 적는다.
+
+    sha256은 판정 입력 전체로 매기므로 회귀 시험은 그대로다.
+    """
+    u = dict(unit)
+    law = lambda label: re.sub(r" 제\d+조.*$", "", label)  # noqa: E731
+    if len(u.get("고름", [])) > LIST_MAX:
+        u["고름_법령별"] = dict(sorted(Counter(law(x) for x in u.pop("고름")).items()))
+    if "멈춘_길_목록" in u:
+        pairs = Counter(
+            f"{law(m.group(1))} → {law(m.group(2))}"
+            for m in (re.match(r"^(.*?) → (.*?) 「", x) for x in u.pop("멈춘_길_목록"))
+            if m
+        )
+        u["멈춘_길_법령별"] = dict(sorted(pairs.items()))
+    return u
+
+
 def check(repo):
-    """회귀 시험: 시범 2판 여섯 단위를 다시 골라 커밋된 pair-pilot2-쟁점경로.json의 sha256과 견준다. 다르면 끝 코드 1."""
+    """회귀 시험: 시범 2판 여섯 단위를 다시 골라 커밋된 pair-pilot2-길의-종류.json의 sha256과 견준다. 다르면 끝 코드 1."""
     raw, store = sources(), bronze_store()
     src = LawArticles(raw, store)
-    old = json.loads((repo / "eval/selection-pilot/pair-pilot2-쟁점경로.json").read_text(encoding="utf-8"))
+    old = json.loads((repo / "eval/selection-pilot/pair-pilot2-길의-종류.json").read_text(encoding="utf-8"))
     bad = 0
-    for k, v in pair_units(src, (raw, store)).items():
+    for k, v in pair_units(src, (raw, store), compare=False).items():
         if v["sha256"] != old[k]["sha256"]:  # 안전 정지는 None끼리 견준다
             bad += 1
             print(f"바뀜: {k} {old[k]['sha256'][:12]} → {v['sha256'][:12]}")
@@ -465,8 +576,9 @@ def main(repo, *rest):
         if v["sha256"] is None:
             print("시범2판", k, v["안전_정지"])
             continue
-        print("시범2판", k, v["같은_입력"], len(v["고름"]), v["모은_노드"], v["sha256"][:12])
-    (dest / "pair-pilot2-쟁점경로.json").write_text(json.dumps(units, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        print("시범2판", k, v["같은_입력"], len(v["고름"]), v["모은_노드"], v["멈춘_길"], v["부른_횟수"], v["sha256"][:12])
+    units = {k: compact(v) for k, v in units.items()}
+    (dest / "pair-pilot2-길의-종류.json").write_text(json.dumps(units, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

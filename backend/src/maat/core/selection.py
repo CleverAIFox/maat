@@ -2,11 +2,13 @@
 
 설계는 #84의 설계안과 결정 댓글(사용자 승인, 2026-12-28)을 따른다.
 
-- 모으기(ADR-0008 결정 3): 조문에 적힌 링크 문구(인용·위임·준용·정의)만
-  간선으로 쓴다. 닿은 조문을 기준일 문안으로 받아 그 안의 링크를 다시
-  따라간다. 깊이 제한은 없다. 간 조문은 다시 가지 않는다. 깊이는 가장
+- 모으기(ADR-0008 결정 3, ADR-0016): 조문에 적힌 링크 문구(인용·위임·
+  준용·정의)만 간선으로 쓴다. 깊이나 개수로 자르지 않고 길의 종류로
+  거른다. 조례가 직접 인용·준용한 조문에서 시작해 같은 법 안의 길, 준용,
+  정의는 끝까지 따라가고, 다른 법령을 다시 인용해 퍼지는 길은 받지 않고
+  「여기서 멈춤」으로 남긴다. 간 조문은 다시 가지 않는다. 깊이는 가장
   짧은 깊이를 적는다(준용 간선은 깊이를 더하지 않는다). 안전 정지
-  (`SAFETY_NODES`)에 닿으면 자르지 않고 `GraphTooLarge`로 실패한다.
+  (`SAFETY_NODES`)는 경보다. 닿으면 자르지 않고 `GraphTooLarge`로 실패한다.
   못 가져온 링크는 지우지 않고 `미수집`과 까닭을 남긴다.
 - 고르기(ADR-0008 결정 5, #84 2026-12-29 댓글): 판정 입력에는 쟁점에 닿는
   조문과 거기까지 가는 길만 넣는다. 조례가 직접 인용한 조문이 그 칸을
@@ -135,6 +137,7 @@ class Graph:
     missing: dict[Ref, str] = field(default_factory=dict)
     open_links: list[Edge] = field(default_factory=list)
     untraced: list[Edge] = field(default_factory=list)
+    stopped: list[Edge] = field(default_factory=list)  # 여기서 멈춤
 
 
 def kind_of(law: str) -> str:
@@ -249,17 +252,38 @@ def collect(
     alias: dict[str, str],
     max_hops: int | None = None,
     safety: int = SAFETY_NODES,
+    follow: str = "경로",
 ) -> Graph:
     """start(조례 조문 또는 발췌)에서 링크를 따라 그래프를 모은다.
 
-    깊이 제한은 없다(ADR-0008 결정 3). max_hops는 측정에만 쓴다. 정수면
-    그 깊이까지만 받고 더 먼 링크는 `untraced`(미추적)에 남긴다. 준용
-    간선은 깊이를 더하지 않는다. 깊이는 0-1 너비 우선 탐색으로 가장 짧은
-    값을 적는다.
+    깊이나 개수로 자르지 않고 길의 종류로 거른다(ADR-0016). follow가
+    「경로」(기본)이면 start가 직접 인용·준용한 조문에서 시작해 같은 법
+    안의 길(법·시행령·시행규칙, 같은 법의 다른 조), 준용, 정의만 끝까지
+    따라간다. 다른 법령을 다시 인용하는 간선은 받지 않고 `stopped`(여기서
+    멈춤)에 남긴다. 정의 조인지는 대상 법령의 조 제목 목록으로 본다.
+    「전부」이면 링크를 모두 따라간다(ADR-0008, 비교 측정용).
+
+    max_hops는 측정에만 쓴다. 정수면 그 깊이까지만 받고 더 먼 링크는
+    `untraced`(미추적)에 남긴다. 준용 간선은 깊이를 더하지 않는다. 깊이는
+    0-1 너비 우선 탐색으로 가장 짧은 값을 적는다.
 
     Raises:
-        GraphTooLarge: 받은 조문이 safety개를 넘으려 할 때.
+        GraphTooLarge: 받은 조문이 safety개를 넘으려 할 때. 경보다.
+            자르지 않고 실패로 알린다.
     """
+    if follow not in ("경로", "전부"):
+        raise ValueError(f"follow는 경로 또는 전부: {follow}")
+    defs: dict[str, set[str]] = {}
+
+    def is_definition(law: str, no: str) -> bool:
+        if law not in defs:
+            try:
+                table = src.titles(law, as_of)
+            except Missing:
+                table = {}
+            defs[law] = {n for t, n in table.items() if t.replace(" ", "") == "정의"}
+        return no in defs[law]
+
     g = Graph()
     g.nodes[start.ref] = start
     g.depth[start.ref] = 0
@@ -280,6 +304,20 @@ def collect(
                 continue
             if dst == ref:
                 continue  # 조문 머리의 자기 번호
+            if (
+                follow == "경로"
+                and ref != start.ref
+                and kind != "준용"
+                and _base_law(dst.law) != _base_law(ref.law)
+                and dst not in g.nodes  # 다른 길로 이미 받은 조는 간선만 더한다
+            ):
+                if not is_definition(dst.law, dst.no):
+                    key = (ref, dst, "멈춤", phrase, para)
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        g.stopped.append(Edge(ref, dst, kind, phrase, para))
+                    continue
+                kind = "정의"
             nxt = hop if kind == "준용" else hop + 1
             edge = Edge(ref, dst, kind, phrase, para)
             key = (ref, dst, kind, phrase, para)
@@ -393,6 +431,7 @@ class Selection:
     missing: dict[Ref, str]
     open_links: list[Edge]
     path: list[Edge] = field(default_factory=list)
+    stopped: list[Edge] = field(default_factory=list)  # 여기서 멈춤(기록용)
     text: str = ""
     sha256: str = ""
 
@@ -450,6 +489,7 @@ def select(
     on_path = {e.dst for e in path}
     missing = {r: w for r, w in graph.missing.items() if full or r in on_path}
     open_links = [e for e in graph.open_links if full or e.src in keep]
+    stopped = [e for e in graph.stopped if full or e.src in keep]
 
     def add(ref: Ref, art: Article, role: str) -> None:
         arts[ref] = art
@@ -484,6 +524,7 @@ def select(
         missing,
         open_links,
         path,
+        stopped,
     )
     sel.text = render(sel)
     sel.sha256 = hashlib.sha256(sel.text.encode()).hexdigest()
