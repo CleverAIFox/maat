@@ -2,14 +2,20 @@
 
 설계는 #84의 설계안과 결정 댓글(사용자 승인, 2026-12-28)을 따른다.
 
-- 모으기: 조문에 적힌 링크 문구(인용·위임·준용·정의)만 간선으로
-  쓴다. 닿은 조문을 기준일 문안으로 받아 그 안의 링크를 다시 따라간다.
-  간 조문은 다시 가지 않는다. 깊이는 max_hops로 정한다(None이면 제한
-  없음). 못 가져온 링크는 지우지 않고 `미수집`과 까닭을 남긴다.
-- 고르기: 조례 조문, 링크로 닿은 조문 전부, 기본 노드(헌법과
-  지방자치법의 조례 조항), 카드가 늘 붙이는 조문. 같은 조의 다른 항은
-  조 단위로 받으므로 함께 들어가고, 링크가 닿은 항을 따로 적는다.
-  쟁점 칸(#40)으로 더 좁히는 일은 아직 하지 않는다.
+- 모으기(ADR-0008 결정 3): 조문에 적힌 링크 문구(인용·위임·준용·정의)만
+  간선으로 쓴다. 닿은 조문을 기준일 문안으로 받아 그 안의 링크를 다시
+  따라간다. 깊이 제한은 없다. 간 조문은 다시 가지 않는다. 깊이는 가장
+  짧은 깊이를 적는다(준용 간선은 깊이를 더하지 않는다). 안전 정지
+  (`SAFETY_NODES`)에 닿으면 자르지 않고 `GraphTooLarge`로 실패한다.
+  못 가져온 링크는 지우지 않고 `미수집`과 까닭을 남긴다.
+- 고르기(ADR-0008 결정 5, #84 2026-12-29 댓글): 판정 입력에는 쟁점에 닿는
+  조문과 거기까지 가는 길만 넣는다. 조례가 직접 인용한 조문이 그 칸을
+  규율하는 상위법 노드이고, 거기서 더 가는 길은 위임 사슬(같은 법의
+  시행령·시행규칙), 준용, 정의 간선만 잇는다. 다른 법령을 다시 인용해
+  퍼지는 길은 모은 그래프에만 두고 입력에는 넣지 않는다. 기본 노드(헌법과
+  지방자치법의 조례 조항)와 발동한 카드가 늘 붙이는 조문을 더한다. 같은
+  조의 다른 항은 조 단위로 받으므로 함께 들어가고, 링크가 닿은 항을 따로
+  적는다.
 - 같은 입력: 법령 위계, 법령 이름, 조 번호 차례로 늘어놓고 sha256을
   단다. 시간, 난수, 집합 순서에 기대지 않는다. 입력이 커도 자르지 않는다.
 
@@ -20,30 +26,41 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Protocol
 
 # 링크 대상의 법령 이름: 「…」, 붙여 쓴 이름(…법, …법률, …법 시행령, …규칙,
-# …규정), 줄임말.
+# …규정, 두 글자 법전 형법·민법·상법), 줄임말.
 _NAME = (
     r"「(?P<q>[^」]{2,60})」"
-    r"|(?P<b>[가-힣·ㆍ]{2,40}?(?:법률|법|규정|규칙)(?:\s?시행령|\s?시행규칙)?)"
+    r"|(?P<b>(?:형법|민법|상법|[가-힣·ㆍ]{2,40}?(?:법률|법|규정|규칙))(?:\s?시행령|\s?시행규칙)?)"
 )
+# 장을 거쳐 조를 가리키는 꼴: 「형법 제8장 공무방해에 관한 죄중 제136조」.
+_CHAPTER = r"(?:제\s*\d+\s*장(?:의\s*\d+)?[^「」\n.]{0,30}?(?:중|가운데)\s*)?"
 _ART = (
     r"제\s*(?P<n>\d+)\s*조(?:\s*의\s*(?P<m>\d+))?"
     r"(?:\s*제\s*(?P<p>\d+)\s*항)?(?:\s*제\s*(?P<h>\d+)\s*호)?"
 )
 LINK = re.compile(
-    rf"(?:(?:{_NAME})\s*(?:\([^)]{{0,40}}\))?\s*|(?P<rel>같은\s*법\s*시행령|같은\s*법\s*시행규칙|같은\s*법|이\s*법|동법|법\s*시행령|법\s*시행규칙|시행령|시행규칙|영|법|규칙)\s*)?{_ART}"
+    rf"(?:(?:{_NAME})\s*(?:\([^)]{{0,40}}\))?\s*{_CHAPTER}|(?P<rel>같은\s*법\s*시행령|같은\s*법\s*시행규칙|같은\s*법|이\s*법|동법|법\s*시행령|법\s*시행규칙|시행령|시행규칙|영|법|규칙)\s*{_CHAPTER})?{_ART}"
 )
 # 「주차장법」(이하 "법"이라 한다), '혁신도시 … 특별법'(이하 '혁신도시법'이라 한다)
 ALIAS = re.compile(
     r"[「‘'\"“](?P<full>[^」’'\"”]{2,80})[」’'\"”]\s*\(\s*이하\s*[‘'\"“「]?(?P<short>[^’'\"”」)]{1,20})[’'\"”」]?\s*(?:이?라|로)\s*한다\s*\)"
 )
-LIST_GAP = re.compile(r"\s*(?:[,，ㆍ·]|및|와|과|또는|이나|나)\s*")
+# 나열의 이음: 「제10조의2, 제17조 및 제19조」, 「제250조부터 제253조까지」,
+# 「제253조까지의 죄 또는 그 미수죄, 제287조」, 「제292조(제287조부터 제289조까지의
+# 규정에 해당하는 경우로 한정한다)ㆍ제293조」, 「제337조 전단ㆍ제338조」, 「제342조의
+# 미수죄, 제347조」.
+LIST_GAP = re.compile(
+    r"\s*(?:까지|전단|후단|본문|단서)?\s*(?:의\s*(?:죄|미수죄|규정)[^「」()\n]{0,30}?)?\s*\)?\s*"
+    r"(?:[,，ㆍ·(]|및|와|과|또는|이나|나|부터)\s*"
+)
 DELEGATE = re.compile(r"(대통령령|총리령|[가-힣]+부령|조례)(?:으로|로)\s*정")
 RANK = {"헌법": 0, "법률": 1, "시행령": 2, "시행규칙": 3, "조례": 4}
-MAX_NODES = 200
+# 안전 정지. 닿으면 자르지 않고 실패로 알린다(#84 2026-12-29 댓글).
+SAFETY_NODES = 5000
 
 
 class Articles(Protocol):
@@ -60,6 +77,10 @@ class Articles(Protocol):
     def titles(self, law: str, as_of: str) -> dict[str, str]:
         """기준일 시행본의 {조 제목: 조 번호}."""
         ...
+
+
+class GraphTooLarge(Exception):  # noqa: N818
+    """모으기가 안전 정지(SAFETY_NODES)에 닿음. 그래프를 자르지 않고 실패한다."""
 
 
 class Missing(Exception):  # noqa: N818
@@ -109,6 +130,7 @@ class Graph:
     """모은 그래프."""
 
     nodes: dict[Ref, Article] = field(default_factory=dict)
+    depth: dict[Ref, int] = field(default_factory=dict)
     edges: list[Edge] = field(default_factory=list)
     missing: dict[Ref, str] = field(default_factory=dict)
     open_links: list[Edge] = field(default_factory=list)
@@ -226,47 +248,71 @@ def collect(
     as_of: str,
     alias: dict[str, str],
     max_hops: int | None = None,
+    safety: int = SAFETY_NODES,
 ) -> Graph:
     """start(조례 조문 또는 발췌)에서 링크를 따라 그래프를 모은다.
 
-    max_hops가 None이면 깊이 제한이 없다(설계안). 정수면 시작에서 그
-    홉까지만 받고, 더 먼 링크는 받지 않고 `untraced`(미추적)에 남긴다.
-    준용 간선은 홉으로 세지 않는다(시범 2판 규칙). 어느 쪽이든
-    MAX_NODES에서 멈추고 남은 것은 미수집으로 둔다.
+    깊이 제한은 없다(ADR-0008 결정 3). max_hops는 측정에만 쓴다. 정수면
+    그 깊이까지만 받고 더 먼 링크는 `untraced`(미추적)에 남긴다. 준용
+    간선은 깊이를 더하지 않는다. 깊이는 0-1 너비 우선 탐색으로 가장 짧은
+    값을 적는다.
+
+    Raises:
+        GraphTooLarge: 받은 조문이 safety개를 넘으려 할 때.
     """
     g = Graph()
     g.nodes[start.ref] = start
-    queue: list[tuple[Article, dict[str, str], int]] = [(start, alias, 0)]
+    g.depth[start.ref] = 0
+    als: dict[Ref, dict[str, str]] = {start.ref: alias}
+    queue: deque[tuple[Ref, int]] = deque([(start.ref, 0)])
+    seen_edges: set[tuple[Ref, Ref, str, str, str]] = set()
     while queue:
-        node, al, hop = queue.pop(0)
-        here = node.ref.law
-        for dst, kind, phrase, para in find_links(node.text, here, al):
+        ref, hop = queue.popleft()
+        if hop != g.depth.get(ref):
+            continue  # 더 짧은 깊이로 이미 다시 넣었다
+        node = g.nodes[ref]
+        for dst, kind, phrase, para in find_links(node.text, ref.law, als[ref]):
             if dst is None:
-                g.open_links.append(Edge(node.ref, None, kind, phrase, para))
+                key = (ref, ref, kind, phrase, para)
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    g.open_links.append(Edge(ref, None, kind, phrase, para))
                 continue
-            edge = Edge(node.ref, dst, kind, phrase, para)
+            if dst == ref:
+                continue  # 조문 머리의 자기 번호
             nxt = hop if kind == "준용" else hop + 1
-            if dst in g.nodes or dst in g.missing:
+            edge = Edge(ref, dst, kind, phrase, para)
+            key = (ref, dst, kind, phrase, para)
+            if max_hops is not None and nxt > max_hops and dst not in g.depth:
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    g.untraced.append(edge)
+                continue
+            if key not in seen_edges:
+                seen_edges.add(key)
                 g.edges.append(edge)
+            if dst in g.missing:
                 continue
-            if max_hops is not None and nxt > max_hops:
-                g.untraced.append(edge)
-                continue
-            g.edges.append(edge)
-            if len(g.nodes) >= MAX_NODES:
-                g.missing[dst] = f"노드 상한 {MAX_NODES}"
-                continue
-            try:
-                art = src.article(dst.law, dst.no, as_of)
-            except Missing as e:
-                g.missing[dst] = str(e.args[0]) if e.args else "받지 못함"
-                continue
-            g.nodes[dst] = art
-            # 법 조문 안의 「법」·「영」은 그 법과 그 시행령이다.
-            base = _base_law(art.ref.law)
-            queue.append(
-                (art, {"영": base + " 시행령", "규칙": base + " 시행규칙"}, nxt)
-            )
+            if dst not in g.nodes:
+                if len(g.nodes) >= safety:
+                    raise GraphTooLarge(
+                        f"안전 정지 {safety}개에 닿음: {start.ref.label()}"
+                    )
+                try:
+                    art = src.article(dst.law, dst.no, as_of)
+                except Missing as e:
+                    g.missing[dst] = str(e.args[0]) if e.args else "받지 못함"
+                    continue
+                g.nodes[dst] = art
+                # 법 조문 안의 「법」·「영」은 그 법과 그 시행령이다.
+                base = _base_law(art.ref.law)
+                als[dst] = {"영": base + " 시행령", "규칙": base + " 시행규칙"}
+            if nxt < g.depth.get(dst, 1 << 30):
+                g.depth[dst] = nxt
+                if kind == "준용":
+                    queue.appendleft((dst, nxt))
+                else:
+                    queue.append((dst, nxt))
     # 정의: 「정의」 조로 닿은 간선은 용어 뜻으로 본다.
     g.edges = [
         Edge(e.src, e.dst, "정의", e.phrase, e.para)
@@ -277,6 +323,42 @@ def collect(
         for e in g.edges
     ]
     return g
+
+
+def issue_paths(graph: Graph, start: Ref) -> tuple[set[Ref], list[Edge]]:
+    """쟁점에 닿는 노드와 거기까지 가는 간선.
+
+    조례(start)가 직접 인용·준용한 조문이 쟁점 칸을 규율하는 노드다.
+    거기서는 위임 사슬(같은 법의 시행령·시행규칙), 준용, 정의 간선만 잇는다.
+    """
+    keep = {start}
+    path: list[Edge] = []
+    out: dict[Ref, list[Edge]] = {}
+    for e in graph.edges:
+        if e.dst is not None:
+            out.setdefault(e.src, []).append(e)
+    todo = [start]
+    while todo:
+        ref = todo.pop(0)
+        for e in out.get(ref, []):
+            if e.dst is None or e.dst not in graph.nodes:
+                if e.src == start or _chain(e):
+                    path.append(e)
+                continue
+            if not (e.src == start or _chain(e)):
+                continue
+            path.append(e)
+            if e.dst not in keep:
+                keep.add(e.dst)
+                todo.append(e.dst)
+    return keep, path
+
+
+def _chain(e: Edge) -> bool:
+    """조례 다음부터 이을 간선: 준용, 정의, 같은 법의 위임 사슬."""
+    if e.kind in ("준용", "정의"):
+        return True
+    return e.dst is not None and _base_law(e.dst.law) == _base_law(e.src.law)
 
 
 @dataclass(frozen=True)
@@ -293,6 +375,12 @@ class Card:
 # 기본 노드(설계안 1-3): 헌법과 지방자치법의 조례 조항. 지방자치법은 판마다
 # 조 번호가 달라(제15조 → 제22조 → 제28조) 제목 「조례」로 찾는다.
 BASE = Card("기본", (("대한민국헌법", "117"), ("지방자치법", "조례")))
+# 소관사무 카드는 지방자치법 「지방자치단체의 사무범위」를 늘 붙인다.
+# #84 측정의 두 방향에서 모두 나온 조다(사용자 승인 2026-12-29).
+# 판마다 조 번호가 달라 제목으로 찾는다.
+CARDS = {
+    "소관사무": Card("소관사무", (("지방자치법", "지방자치단체의 사무범위"),)),
+}
 
 
 @dataclass
@@ -304,6 +392,7 @@ class Selection:
     linked_paras: dict[Ref, list[str]]
     missing: dict[Ref, str]
     open_links: list[Edge]
+    path: list[Edge] = field(default_factory=list)
     text: str = ""
     sha256: str = ""
 
@@ -339,16 +428,28 @@ def resolve(src: Articles, card: Card, as_of: str) -> list[tuple[Ref | None, str
 
 
 def select(
-    src: Articles, graph: Graph, as_of: str, cards: tuple[Card, ...] = ()
+    src: Articles,
+    graph: Graph,
+    as_of: str,
+    cards: tuple[Card, ...] = (),
+    full: bool = False,
 ) -> Selection:
     """그래프에서 판정 입력을 고른다.
 
-    시작 노드, 링크로 닿은 노드, 기본 노드, 카드 조문을 넣는다.
+    쟁점 경로(`issue_paths`)의 노드, 기본 노드, cards가 붙이는 조문을 넣는다.
+    full이면 모은 노드를 모두 넣는다(측정용).
     """
     arts: dict[Ref, Article] = {}
     roles: dict[Ref, list[str]] = {}
     paras: dict[Ref, list[str]] = {}
-    missing = dict(graph.missing)
+    start = next(r for r, d in graph.depth.items() if d == 0)
+    if full:
+        keep, path = set(graph.nodes), list(graph.edges)
+    else:
+        keep, path = issue_paths(graph, start)
+    on_path = {e.dst for e in path}
+    missing = {r: w for r, w in graph.missing.items() if full or r in on_path}
+    open_links = [e for e in graph.open_links if full or e.src in keep]
 
     def add(ref: Ref, art: Article, role: str) -> None:
         arts[ref] = art
@@ -356,8 +457,9 @@ def select(
             roles[ref].append(role)
 
     for ref, art in graph.nodes.items():
-        add(ref, art, "조례" if art.kind == "조례" else "링크")
-    for e in graph.edges:
+        if ref in keep:
+            add(ref, art, "조례" if art.kind == "조례" else "링크")
+    for e in path:
         if e.dst in arts:
             if e.kind == "정의":
                 add(e.dst, arts[e.dst], "용어 뜻")
@@ -380,7 +482,8 @@ def select(
         roles,
         {k: sorted(v) for k, v in paras.items()},
         missing,
-        list(graph.open_links),
+        open_links,
+        path,
     )
     sel.text = render(sel)
     sel.sha256 = hashlib.sha256(sel.text.encode()).hexdigest()

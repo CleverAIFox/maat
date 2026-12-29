@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
+
 from maat.core.selection import (
+    CARDS,
     Article,
     Card,
+    GraphTooLarge,
     Missing,
     Ref,
     aliases,
@@ -150,3 +154,107 @@ def test_listed_articles_keep_the_law() -> None:
     )
     got = [d.label() for d, *_ in find_links(text, ORDINANCE, {"법": LAW}) if d]
     assert got == ["주차장법 제10조의2", "주차장법 제17조", "주차장법 제19조의3"]
+
+
+def test_range_and_chapter_keep_the_law() -> None:
+    text = (
+        "「형법」 제250조부터 제253조까지의 죄 또는 그 미수죄, "
+        "제287조부터 제289조까지ㆍ제292조의 죄. "
+        "형법 제8장 공무방해에 관한 죄중 제136조ㆍ제141조의 죄. 제5조를 본다. "
+        "「형법」 제292조(제287조부터 제289조까지의 규정에 해당하는 경우로 "
+        "한정한다)ㆍ제293조의 죄 또는 그 미수죄, 제297조. "
+        "「형법」 제337조 전단ㆍ제338조 전단ㆍ제339조의 미수죄, 제347조. "
+        "제6조의 규정에 따라"
+    )
+    got = [d.label() for d, *_ in find_links(text, LAW, {}) if d]
+    assert got == [
+        "형법 제250조",
+        "형법 제253조",
+        "형법 제287조",
+        "형법 제289조",
+        "형법 제292조",
+        "형법 제136조",
+        "형법 제141조",
+        f"{LAW} 제5조",
+        "형법 제292조",
+        "형법 제287조",
+        "형법 제289조",
+        "형법 제293조",
+        "형법 제297조",
+        "형법 제337조",
+        "형법 제338조",
+        "형법 제339조",
+        "형법 제347조",
+        f"{LAW} 제6조",
+    ]
+
+
+def test_own_heading_is_not_a_link() -> None:
+    src = FakeLaw()
+    src.arts[(LAW, "제9조")] = Article(
+        Ref(LAW, "제9조"), "주차요금", "제9조 (주차요금) 주차요금을 받는다."
+    )
+    g = collect(src, start("법 제9조"), "20261224", {"법": LAW})
+    assert all(e.src != e.dst for e in g.edges)
+
+
+def test_cycle_ends_and_nodes_appear_once() -> None:
+    src = FakeLaw()
+    src.arts[(LAW, "제1조")] = Article(Ref(LAW, "제1조"), "가", "제2조에 따른다.")
+    src.arts[(LAW, "제2조")] = Article(Ref(LAW, "제2조"), "나", "제1조에 따른다.")
+    g = collect(src, start("법 제1조"), "20261224", {"법": LAW})
+    assert sorted(r.label() for r in g.nodes if r.law == LAW) == [
+        f"{LAW} 제1조",
+        f"{LAW} 제2조",
+    ]
+
+
+def test_depth_is_shortest_with_conformity() -> None:
+    src = FakeLaw()
+    src.arts[(LAW, "제1조")] = Article(Ref(LAW, "제1조"), "가", "제3조에 따른다.")
+    src.arts[(LAW, "제2조")] = Article(Ref(LAW, "제2조"), "나", "제3조를 준용한다.")
+    src.arts[(LAW, "제3조")] = Article(Ref(LAW, "제3조"), "다", "제4조에 따른다.")
+    src.arts[(LAW, "제4조")] = Article(Ref(LAW, "제4조"), "라", "끝.")
+    g = collect(src, start("법 제1조 및 법 제2조"), "20261224", {"법": LAW})
+    # 제1조를 거치면 2, 제2조의 준용을 거치면 1이다. 가장 짧은 1을 적는다.
+    assert g.depth[Ref(LAW, "제3조")] == 1
+    assert g.depth[Ref(LAW, "제4조")] == 2
+
+
+def test_safety_stop_fails_instead_of_cutting() -> None:
+    with pytest.raises(GraphTooLarge):
+        collect(FakeLaw(), start("법 제9조제3항"), "20261224", {"법": LAW}, safety=2)
+
+
+def test_selection_keeps_issue_path_only() -> None:
+    src = FakeLaw()
+    src.arts[(LAW, "제17조")] = Article(
+        Ref(LAW, "제17조"), "노외주차장의 관리", "「건축법」 제5조에 따른다."
+    )
+    src.arts[("건축법", "제5조")] = Article(
+        Ref("건축법", "제5조"), "적용의 완화", "「도시계획법」 제3조에 따른다."
+    )
+    g = collect(src, start("법 제9조제3항과 법 제17조"), "20261224", {"법": LAW})
+    assert Ref("건축법", "제5조") in g.nodes
+    s = select(src, g, "20261224")
+    # 같은 법의 사슬(제9조 → 제8조의2)과 정의는 들어간다.
+    # 다른 법령을 다시 인용한 길은 빠진다.
+    assert Ref(LAW, "제8조의2") in s.articles
+    assert Ref("도로교통법", "제2조") in s.articles
+    assert Ref("건축법", "제5조") not in s.articles
+    assert all(e.dst in s.articles or e.dst in s.missing for e in s.path)
+    assert Ref("건축법", "제5조") in select(src, g, "20261224", full=True).articles
+
+
+def test_jurisdiction_card_attaches_scope_article() -> None:
+    src = FakeLaw()
+    src.arts[("지방자치법", "제13조")] = Article(
+        Ref("지방자치법", "제13조"), "지방자치단체의 사무범위", "주민의 복지"
+    )
+    src.titles = lambda law, as_of: {  # type: ignore[method-assign]
+        "조례": "제28조",
+        "지방자치단체의 사무범위": "제13조",
+    }
+    g = collect(src, start("법 제9조"), "20261224", {"법": LAW})
+    s = select(src, g, "20261224", (CARDS["소관사무"],))
+    assert "소관사무" in s.roles[Ref("지방자치법", "제13조")]

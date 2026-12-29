@@ -13,6 +13,7 @@ import asyncio
 from datetime import timedelta
 from typing import Any
 
+import anyio
 import httpx
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from mcp.shared.exceptions import McpError
@@ -35,6 +36,12 @@ def _transient(exc: BaseException) -> bool:
         return code == 429 or code >= 500
     if isinstance(exc, (httpx.TransportError, TimeoutError)):
         return True
+    if isinstance(exc, (anyio.ClosedResourceError, anyio.BrokenResourceError)):
+        # 서버가 연결을 끊은 뒤 쓰기 통로가 닫힘(원인이 끊겨 올라온다)
+        return True
+    if isinstance(exc, McpError) and exc.error.code != NOT_FOUND:
+        # law-mcp가 법제처 쪽 장애를 알리는 오류(「잠시 후 다시 시도할 것」)
+        return "다시 시도" in (exc.error.message or "")
     return exc.__cause__ is not None and _transient(exc.__cause__)
 
 
