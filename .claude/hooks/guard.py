@@ -5,7 +5,8 @@
 바꾸거나 명령을 이어 붙이면 빠져나간다. 이 훅은 명령을 토막 내어 다시 본다.
 
 막는 것:
-    - 강제 푸시(``--force``, ``-f``, ``--force-with-lease``, ``+`` refspec)
+    - 강제 푸시(``--force``, ``-f``, ``--force-with-lease``, ``+`` refspec).
+      heredoc 본문은 셸이 받을 때만 명령으로 본다(aind 2026-12-28 오탐)
     - 훅 건너뛰기(``--no-verify``, ``git commit -n``, ``SKIP=``,
       ``core.hooksPath`` 바꾸기)
     - 프로젝트가 ``.claude/human-only.txt``에 적은 "사람만 치는 명령"
@@ -13,6 +14,14 @@
     - 흔한 골든·스냅숏 갱신 플래그(``--update-golden``, ``--snapshot-update`` 등)
     - 사람의 확인을 대신하는 것(``--signoff``, ``git commit -s``, PR 승인)
     - 도구별 지침 파일 만들기(CLAUDE.md 등. 금지 지침 파일 훅과 같은 목록)
+    - 에이전트 계정 바꾸기(#112 5단계)를 켠 뒤(환경 변수 ``AIND_AGENT_ACCOUNT=app``):
+      사용자 토큰 꺼내기(``gh auth token``, 키체인 값 직접 읽기), ``gh auth``
+      로그인·전환, 명령 안에서 자격 증명 환경(``GH_TOKEN``, ``GH_CONFIG_DIR``,
+      ``GIT_CONFIG_*``)이나 git 자격 증명 도우미 바꾸기. 끈 동안은 보지 않는다.
+    - 저장소 밖에 새 파일 만들기(Write, Bash의 ``>``, ``cp``, ``mv``, ``tee``,
+      ``mkdir``, ``touch``, ``mktemp``, ``git clone``, ``curl -o`` 등, aind#156).
+      임시 파일은 저장소의 ``.tmp/``에 둔다. 허용 목록(``ALLOW_DEFAULT``와
+      ``.claude/outside-allow.txt``)에 든 곳과 이미 있는 파일은 통과한다.
 
 종료 코드 2는 도구 실행을 막고 stderr를 에이전트에게 보여 준다. 표준 라이브러리만 쓴다.
 
@@ -27,6 +36,8 @@ import os
 import re
 import shlex
 import sys
+from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
 
@@ -67,6 +78,186 @@ def forbidden_path(path: str) -> bool:
     return any(parts[i : i + 2] == (".kiro", "steering") for i in range(len(parts)))
 
 
+# 저장소 밖이어도 새 파일을 만들 수 있는 곳(glob, ``~``는 홈). 프로젝트는
+# .claude/outside-allow.txt에 더한다(사람이 적는다).
+ALLOW_DEFAULT = (
+    # 장치(/dev/null 등)
+    "/dev/*",
+    # 에이전트의 메모리 폴더
+    "~/.claude/projects/*/memory",
+    # 하네스의 작업 폴더(scratchpad). macOS에서 /tmp는 /private/tmp다.
+    "/tmp/claude-*",
+    "/private/tmp/claude-*",
+)
+ALLOW_FILE = "outside-allow.txt"
+OUTSIDE_BLOCK = (
+    "저장소 밖에 새 파일을 만들 수 없습니다: {path}. 임시 파일은 저장소의 "
+    ".tmp/에 두고, 남겨야 하면 커밋합니다. 꼭 저장소 밖이어야 하면 사람이 "
+    ".claude/outside-allow.txt에 더합니다."
+)
+# 명령 앞에 붙어 뒤의 명령을 그대로 돌리는 것
+WRAPPERS = {"env", "sudo", "command", "nohup", "time", "exec", "xargs"}
+
+
+def project_root() -> Path:
+    """저장소 폴더. Claude Code가 주는 CLAUDE_PROJECT_DIR를 먼저 본다."""
+    project = os.environ.get("CLAUDE_PROJECT_DIR")
+    if project:
+        return Path(project)
+    return Path(__file__).resolve().parents[2]
+
+
+def allow_patterns(root: Path) -> list[str]:
+    """허용 목록: 기본값과 프로젝트의 .claude/outside-allow.txt. ``~``를 푼다."""
+    try:
+        lines = (root / ".claude" / ALLOW_FILE).read_text("utf-8").splitlines()
+    except OSError:
+        lines = []
+    extra = [
+        ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    return [os.path.expanduser(p) for p in (*ALLOW_DEFAULT, *extra)]
+
+
+@dataclass
+class Where:
+    """새 파일 검사의 기준: 저장소, 지금 폴더, 허용 목록."""
+
+    root: Path
+    cwd: str
+    allow: list[str] = field(default_factory=list)
+
+    def resolve(self, path: str) -> str | None:
+        """절대 경로. 변수나 명령 치환이 들어 있어 알 수 없으면 None."""
+        if not path or any(c in path for c in "$`*?"):
+            return None
+        return os.path.normpath(os.path.join(self.cwd, os.path.expanduser(path)))
+
+    def outside(self, path: str) -> str | None:
+        """새로 생길 파일이 저장소 밖이고 허용 목록에도 없으면 그 경로."""
+        full = self.resolve(path)
+        if full is None or os.path.lexists(full):
+            return None
+        roots = {str(self.root), os.path.realpath(self.root)}
+        for cand in {full, os.path.realpath(full)}:
+            if any(cand == r or cand.startswith(r.rstrip("/") + "/") for r in roots):
+                return None
+            for pat in self.allow:
+                if fnmatch(cand, pat) or fnmatch(cand, pat.rstrip("/") + "/*"):
+                    return None
+        return full
+
+
+def created_paths(tokens: list[str], where: Where) -> list[str]:
+    """한 토막이 새로 만들 수 있는 파일 경로들(알 수 있는 것만)."""
+    out = [tokens[i + 1] for i, t in enumerate(tokens[:-1]) if t in REDIRECTS]
+    j = 0
+    while j < len(tokens) and (
+        ASSIGNMENT.match(tokens[j]) or PurePosixPath(tokens[j]).name in WRAPPERS
+    ):
+        j += 1
+    if j >= len(tokens):
+        return out
+    name, args = PurePosixPath(tokens[j]).name, tokens[j + 1 :]
+    plain: list[str] = []
+    k = 0
+    while k < len(args):
+        if args[k] in REDIRECTS or args[k] in {"<", "<<", "<<<", ">&"}:
+            k += 2
+            continue
+        plain.append(args[k])
+        k += 1
+    files = [a for a in plain if not a.startswith("-")]
+    if name in {"touch", "tee", "mkdir"}:
+        out += files
+    elif name in {"cp", "mv", "ln", "install"} and len(files) >= 2:
+        dest = where.resolve(files[-1])
+        if dest and os.path.isdir(dest):
+            out += [os.path.join(dest, os.path.basename(f)) for f in files[:-1]]
+        else:
+            out.append(files[-1])
+    elif name == "git" and files[:1] == ["clone"] and len(files) >= 3:
+        out.append(files[-1])
+    elif name in {"curl", "wget"}:
+        flags = {"-o", "--output"} if name == "curl" else {"-O", "--output-document"}
+        out += [plain[i + 1] for i, a in enumerate(plain[:-1]) if a in flags]
+    elif name == "mktemp":
+        out.append(mktemp_path(plain))
+    return out
+
+
+def mktemp_path(args: list[str]) -> str:
+    """Mktemp가 만들 파일의 자리(이름은 아무것이나).
+
+    ``-p 폴더``나 ``--tmpdir=폴더``가 있으면 그 폴더, ``-t``나 ``--tmpdir``만 있거나
+    아무것도 없으면 TMPDIR(없으면 /tmp), 틀만 주면 그 자리(지금 폴더 기준)다.
+    """
+    folder: str | None = None
+    template = ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-p" and i + 1 < len(args):
+            folder = args[i + 1]
+            i += 1
+        elif a.startswith("--tmpdir="):
+            folder = a.split("=", 1)[1]
+        elif a in {"-t", "--tmpdir"}:
+            folder = folder or ""
+        elif not a.startswith("-"):
+            template = a
+        i += 1
+    if folder is None and template:
+        return template
+    base = folder or os.environ.get("TMPDIR") or "/tmp"
+    return os.path.join(base, os.path.basename(template) or "mktemp.new")
+
+
+# 에이전트 계정 바꾸기(#112 5단계, ADR-0017). Claude Code 설정의 env가 이 값을 app으로
+# 두면 켜진다. 켜기 전에는 아래 검사를 하지 않는다.
+AGENT_ACCOUNT_ENV = "AIND_AGENT_ACCOUNT"
+GH_AUTH_BLOCKED = {"token", "login", "switch", "refresh", "setup-git", "logout"}
+CREDENTIAL_ENV = re.compile(
+    r"^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN"
+    r"|GH_CONFIG_DIR|GH_HOST|GIT_CONFIG_(COUNT|GLOBAL|SYSTEM|NOSYSTEM|PARAMETERS)"
+    r"|GIT_CONFIG_(KEY|VALUE)_\d+|GIT_ASKPASS|SSH_ASKPASS)$"
+)
+AGENT_BLOCK = (
+    "에이전트 계정(CleverFox-Agent)으로 일하는 동안에는 {what}. GitHub에 쓰는 명령은 "
+    "just agent <명령>으로 돌립니다(#112, ADR-0017)."
+)
+
+
+def agent_account_on() -> bool:
+    """에이전트 계정 바꾸기가 켜졌나."""
+    return os.environ.get(AGENT_ACCOUNT_ENV) == "app"
+
+
+def check_agent_account(tokens: list[str]) -> str | None:
+    """켰을 때만: 사용자 토큰에 닿거나 자격 증명을 바꾸는 토막을 막는다."""
+    for t in tokens:
+        m = ASSIGNMENT.match(t)
+        if m and CREDENTIAL_ENV.match(m.group(1)):
+            return AGENT_BLOCK.format(what=f"{m.group(1)}를 바꿀 수 없습니다")
+    for i, t in enumerate(tokens):
+        name = PurePosixPath(t).name
+        rest = tokens[i + 1 :]
+        if name == "gh" and rest[:1] == ["auth"] and set(rest[1:2]) & GH_AUTH_BLOCKED:
+            return AGENT_BLOCK.format(what=f"gh auth {rest[1]}를 쓸 수 없습니다")
+        # 키체인 값은 keychain.py와 agent_token.py가 안에서만 꺼낸다(화면에 남지 않게).
+        if (
+            name == "security"
+            and rest[:1]
+            and re.fullmatch(r"find-\w+-password", rest[0])
+        ):
+            return AGENT_BLOCK.format(what="키체인의 비밀번호를 직접 꺼낼 수 없습니다")
+        credential = any("credential" in a.lower() for a in rest)
+        sub = git_args(tokens[i:]) if name == "git" else None
+        if credential and sub and ("-c" in rest or sub[0] == "config"):
+            return AGENT_BLOCK.format(what="git 자격 증명 도우미를 바꿀 수 없습니다")
+    return None
+
+
 OPERATORS = {"&&", "||", ";", "|", "&", ";;", "|&"}
 REDIRECTS = {">", ">>", ">|", "&>", "&>>"}
 WRITE_BLOCK = "도구별 지침 파일은 만들 수 없습니다. AGENTS.md나 PROJECT.md에 씁니다."
@@ -80,6 +271,88 @@ def tokenize(command: str) -> list[str]:
         return list(lexer)
     except ValueError:
         return command.split()
+
+
+# heredoc 본문을 명령으로 읽는 것. 이것이 받는 본문만 명령으로 검사한다.
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "source", ".", "eval"}
+
+
+def split_heredocs(command: str) -> tuple[str, list[tuple[list[str], str]]]:
+    """Heredoc 본문을 떼어 낸다: (본문을 뺀 명령, [(여는 줄의 낱말, 본문)]).
+
+    ``cat > f <<'EOF'`` 의 본문은 명령이 아니라 데이터다. 본문의 ``git push``나
+    ``date +%Y`` 를 명령으로 읽으면 잘못 막는다. 따옴표 안의 ``<<`` 는 낱말
+    하나로 남아 heredoc으로 보지 않는다. 끝 줄이 없으면 heredoc이 아니라고 보고
+    줄을 그대로 둔다(본문인 척 명령을 숨기지 못하게).
+    """
+    lines = command.split("\n")
+    kept: list[str] = []
+    bodies: list[tuple[list[str], str]] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        words = tokenize(line)
+        for j, word in enumerate(words[:-1]):
+            if word != "<<":
+                continue
+            delim = words[j + 1]
+            tabs = delim.startswith("-")
+            delim = delim.removeprefix("-")
+            ends = [
+                k
+                for k in range(i, len(lines))
+                if (lines[k].lstrip("\t") if tabs else lines[k]) == delim
+            ]
+            if not ends:
+                continue
+            bodies.append((words, "\n".join(lines[i : ends[0]])))
+            i = ends[0] + 1
+    return "\n".join(kept), bodies
+
+
+def lines_as_commands(command: str) -> str:
+    """따옴표와 주석 밖의 줄바꿈을 명령 구분(``;``)으로 바꾼다.
+
+    다음 줄의 ``-f`` 나 ``+`` 가 앞 줄 ``git push`` 의 인자로 읽히지 않게 한다.
+    줄 끝의 역빗금(이어 쓰기)은 빈칸으로 본다.
+    """
+    out: list[str] = []
+    quote = ""
+    comment = False
+    word_start = True
+    i = 0
+    while i < len(command):
+        c = command[i]
+        nxt = command[i + 1] if i + 1 < len(command) else ""
+        if comment:
+            comment = c != "\n"
+            out.append("\n;" if c == "\n" else c)
+            word_start = c == "\n"
+        elif quote:
+            if c == "\\" and quote == '"' and nxt:
+                out.append(c + nxt)
+                i += 1
+            else:
+                quote = "" if c == quote else quote
+                out.append(c)
+        elif c == "\\" and nxt:
+            out.append(" " if nxt == "\n" else c + nxt)
+            i += 1
+            word_start = nxt == "\n"
+        elif c == "\n":
+            out.append("\n;")
+            word_start = True
+        else:
+            if c in "'\"":
+                quote = c
+            elif c == "#" and word_start:
+                comment = True
+            word_start = c in " \t;&|()"
+            out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def segments(tokens: list[str]) -> list[list[str]]:
@@ -206,15 +479,33 @@ def matches_rule(tokens: list[str], rule: list[str]) -> bool:
     return False
 
 
-def check_bash(command: str, rules: list[list[str]] | None = None) -> str | None:
-    """명령 전체를 토막마다 본다."""
+def check_bash(
+    command: str, rules: list[list[str]] | None = None, where: Where | None = None
+) -> str | None:
+    """명령 전체를 토막마다 본다. where가 없으면 새 파일의 자리는 보지 않는다."""
     rules = human_only_rules() if rules is None else rules
-    for seg in segments(tokenize(command)):
+    text, bodies = split_heredocs(command)
+    for words, body in bodies:
+        shell = any(PurePosixPath(w).name in SHELLS for w in words)
+        if shell and (reason := check_bash(body, rules, where)):
+            return reason
+    for seg in segments(tokenize(lines_as_commands(text))):
         for rule in rules:
             if matches_rule(seg, rule):
                 return f"`{' '.join(rule)}`는 사람만 칩니다(.claude/human-only.txt)."
         if reason := check_segment(seg):
             return reason
+        if agent_account_on() and (reason := check_agent_account(seg)):
+            return reason
+        if where is None:
+            continue
+        # 앞 토막의 cd를 따라간다(cd /tmp && echo x > a).
+        if seg[0] == "cd" and len(seg) > 1 and (moved := where.resolve(seg[1])):
+            where.cwd = moved
+            continue
+        for path in created_paths(seg, where):
+            if bad := where.outside(path):
+                return OUTSIDE_BLOCK.format(path=bad)
     return None
 
 
@@ -222,13 +513,17 @@ def check(event: dict) -> str | None:
     """PreToolUse 입력 하나를 보고 막을 이유를 돌려준다."""
     tool = event.get("tool_name", "")
     data = event.get("tool_input") or {}
+    root = project_root()
+    where = Where(root, str(event.get("cwd") or root), allow_patterns(root))
     if tool == "Bash":
-        return check_bash(str(data.get("command", "")))
-    path = data.get("file_path") or data.get("notebook_path") or ""
-    if tool in {"Write", "Edit", "MultiEdit", "NotebookEdit"} and forbidden_path(
-        str(path)
-    ):
+        return check_bash(str(data.get("command", "")), where=where)
+    path = str(data.get("file_path") or data.get("notebook_path") or "")
+    writes = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+    if tool in writes and forbidden_path(path):
         return WRITE_BLOCK
+    # Edit류는 이미 있는 파일만 고친다. 새 파일은 Write로 생긴다.
+    if tool in {"Write", "NotebookEdit"} and (bad := where.outside(path)):
+        return OUTSIDE_BLOCK.format(path=bad)
     return None
 
 
