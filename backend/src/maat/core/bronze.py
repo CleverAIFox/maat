@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 LAW_MCP = "law-mcp"
 LAW_API = "law-api"
+# 국민참여입법센터 정보공개 API(자치법규 의견제시 사례, #44).
+LAWMAKING = "lawmaking"
 REDACTED = "***"
 DATE = re.compile(r"^\d{8}$")
 LAW_REF = re.compile(r"^(?P<law>.+?)\s*(?P<no>제\d+조(?:의\d+)?)$")
@@ -44,7 +46,7 @@ class Request:
     """근거 출처에 보내는 요청 하나.
 
     Attributes:
-        source: LAW_MCP 또는 LAW_API.
+        source: LAW_MCP, LAW_API, LAWMAKING 가운데 하나.
         op: law-mcp 도구 이름이나 Open API 대상(prec 등).
         args: 인자. 비밀값(OC)은 넣지 않는다. 어댑터가 따로 붙인다.
     """

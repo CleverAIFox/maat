@@ -9,12 +9,14 @@ from anyio import ClosedResourceError
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData
 
-from maat.adapters import lawapi
+from maat.adapters import lawapi, lawmaking
 from maat.adapters.lawapi import LawApi
+from maat.adapters.lawmaking import Lawmaking
 from maat.adapters.lawmcp import _transient
 from maat.core.bronze import (
     LAW_API,
     LAW_MCP,
+    LAWMAKING,
     Request,
     SourceError,
     collect_ordinance,
@@ -256,3 +258,50 @@ def test_lawapi_ordinance_list_uses_search_endpoint(
     assert "/DRF/lawService.do?" in seen[1] and "MST=842499" in seen[1]
     with pytest.raises(SourceError):
         LawApi(OC).fetch(Request(LAW_API, "law", {"MST": "1"}))
+
+
+def test_lawmaking_urls_scrub_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """의견제시 API(#44): 목록·상세 주소, 응답의 OC 지우기, 403과 오류 응답."""
+    seen: list[str] = []
+    body = (
+        "<result><retMsg>200</retMsg><totalCnt>1</totalCnt>"
+        f'<a href="https://x/y?OC={OC}&amp;caseSeq=1">링크</a>'
+        f"<caseSeq>2018000011</caseSeq><note>{OC}</note></result>"
+    )
+
+    def ok(url: str, timeout: float) -> FakeHttp:
+        seen.append(url)
+        return FakeHttp(body.encode())
+
+    monkeypatch.setattr(lawmaking.urllib.request, "urlopen", ok)
+    got = Lawmaking(OC).fetch(
+        Request(LAWMAKING, "list", {"pageIndex": "2", "pageSize": "100"})
+    )
+    Lawmaking(OC).fetch(Request(LAWMAKING, "detail", {"caseSeq": "2018000011"}))
+    assert "/rest/loLsExample.xml?" in seen[0] and "pageIndex=2" in seen[0]
+    assert "/rest/loLsExample/2018000011.xml?" in seen[1]
+    assert f"OC={OC}" in seen[0]  # OC는 요청에만 붙는다
+    assert not has_secret(got, (OC,))
+    assert "<caseSeq>2018000011</caseSeq>" in got["본문"]
+    with pytest.raises(SourceError):
+        Lawmaking(OC).fetch(Request(LAWMAKING, "detail", {"caseSeq": "1/../x"}))
+    with pytest.raises(SourceError):
+        Lawmaking(OC).fetch(Request(LAWMAKING, "list", {"OC": OC}))
+    with pytest.raises(SourceError):
+        Lawmaking("").fetch(Request(LAWMAKING, "list", {}))
+
+    def forbidden(url: str, timeout: float) -> FakeHttp:
+        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(lawmaking.urllib.request, "urlopen", forbidden)
+    with pytest.raises(SourceError) as info:
+        Lawmaking(OC).fetch(Request(LAWMAKING, "list", {}))
+    assert "403" in str(info.value) and OC not in str(info.value)
+
+    monkeypatch.setattr(
+        lawmaking.urllib.request,
+        "urlopen",
+        lambda url, timeout: FakeHttp(b"<result><retMsg>500</retMsg></result>"),
+    )
+    with pytest.raises(SourceError):
+        Lawmaking(OC).fetch(Request(LAWMAKING, "list", {}))

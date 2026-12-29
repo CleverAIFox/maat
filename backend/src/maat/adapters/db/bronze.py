@@ -80,6 +80,17 @@ class PgBronzeStore:
         assert row
         return row[0]
 
+    def responses(self, source: str, op: str) -> list[tuple[dict[str, Any], Any]]:
+        """한 출처·요청 이름의 (인자, 원응답) 전부. 요청 키 차례로."""
+        return [
+            (r[0], r[1])
+            for r in self.conn.execute(
+                "SELECT args, response FROM maat.bronze_response"
+                " WHERE source = %s AND op = %s ORDER BY request_key",
+                (source, op),
+            ).fetchall()
+        ]
+
     def dump(self) -> str:
         """모든 원응답을 글 하나로. OC 키가 남았는지 보는 시험에 쓴다."""
         rows = self.conn.execute(

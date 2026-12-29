@@ -63,6 +63,8 @@ class FakeLaw:
     def titles(self, law: str, as_of: str) -> dict[str, str]:
         if law == "지방자치법":
             return {"목적": "제1조", "조례": "제28조"}
+        if law == "도로교통법":
+            return {"목적": "제1조", "정의": "제2조"}
         raise Missing("법령 이름 특정 안 됨")
 
 
@@ -234,7 +236,9 @@ def test_selection_keeps_issue_path_only() -> None:
     src.arts[("건축법", "제5조")] = Article(
         Ref("건축법", "제5조"), "적용의 완화", "「도시계획법」 제3조에 따른다."
     )
-    g = collect(src, start("법 제9조제3항과 법 제17조"), "20261224", {"법": LAW})
+    g = collect(
+        src, start("법 제9조제3항과 법 제17조"), "20261224", {"법": LAW}, follow="전부"
+    )
     assert Ref("건축법", "제5조") in g.nodes
     s = select(src, g, "20261224")
     # 같은 법의 사슬(제9조 → 제8조의2)과 정의는 들어간다.
@@ -258,3 +262,35 @@ def test_jurisdiction_card_attaches_scope_article() -> None:
     g = collect(src, start("법 제9조"), "20261224", {"법": LAW})
     s = select(src, g, "20261224", (CARDS["소관사무"],))
     assert "소관사무" in s.roles[Ref("지방자치법", "제13조")]
+
+
+def test_other_law_citation_stops_and_is_recorded() -> None:
+    """다른 법령을 다시 인용하는 길은 받지 않고 「여기서 멈춤」으로 남긴다(ADR-0016)."""
+    src = FakeLaw()
+    src.arts[(LAW, "제17조")] = Article(
+        Ref(LAW, "제17조"), "노외주차장의 관리", "「건축법」 제5조에 따른다."
+    )
+    src.arts[("건축법", "제5조")] = Article(
+        Ref("건축법", "제5조"), "적용의 완화", "「도시계획법」 제3조에 따른다."
+    )
+    text = "법 제9조제3항과 법 제17조, 「건축법」 제5조"
+    g = collect(src, start("법 제9조제3항과 법 제17조"), "20261224", {"법": LAW})
+    assert Ref("건축법", "제5조") not in g.nodes
+    assert ("건축법", "제5조") not in src.calls
+    assert [(e.src, e.dst) for e in g.stopped] == [
+        (Ref(LAW, "제17조"), Ref("건축법", "제5조"))
+    ]
+    # 다른 법령이어도 정의 조면 따라간다. 같은 법의 사슬도 따라간다.
+    assert Ref("도로교통법", "제2조") in g.nodes
+    assert Ref(LAW, "제8조의2") in g.nodes
+    s = select(src, g, "20261224")
+    assert [e.dst for e in s.stopped] == [Ref("건축법", "제5조")]
+    # 조례가 직접 인용한 조문은 다른 법령이어도 받는다.
+    g2 = collect(src, start(text), "20261224", {"법": LAW})
+    assert Ref("건축법", "제5조") in g2.nodes
+    assert [e.dst for e in g2.stopped] == [Ref("도시계획법", "제3조")]
+
+
+def test_follow_rejects_unknown_mode() -> None:
+    with pytest.raises(ValueError):
+        collect(FakeLaw(), start("법 제9조"), "20261224", {"법": LAW}, follow="무엇")

@@ -6,7 +6,7 @@ from typing import Any
 
 from maat.adapters import db
 from maat.adapters.call import TransientError, call
-from maat.core.bronze import LAW_API, LAW_MCP, Request, SourceError
+from maat.core.bronze import LAW_API, LAW_MCP, LAWMAKING, Request, SourceError
 
 # 입구(entry)가 어댑터를 바로 import하지 않게 여기서 건넨다(ADR-0015 결정 9).
 __all__ = ["Sources", "TransientError", "bronze_store", "call", "db", "sources"]
@@ -31,11 +31,15 @@ class Sources:
 
 
 def sources() -> Sources:
-    """law-mcp와 법제처 Open API 근거 출처. Open API 키는 LAW_OC에서 읽는다."""
+    """law-mcp, 법제처 Open API, 국민참여입법센터 API 근거 출처.
+
+    Open API 키는 LAW_OC, 국민참여입법센터 OC는 LAWMAKING_OC에서 읽는다.
+    """
     from maat.adapters.lawapi import LawApi
+    from maat.adapters.lawmaking import Lawmaking
     from maat.adapters.lawmcp import LawMcp
 
-    return Sources({LAW_MCP: LawMcp(), LAW_API: LawApi()})
+    return Sources({LAW_MCP: LawMcp(), LAW_API: LawApi(), LAWMAKING: Lawmaking()})
 
 
 def bronze_store():
