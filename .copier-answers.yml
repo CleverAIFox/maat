@@ -1,8 +1,10 @@
 # Copier가 관리하는 파일. 손으로 고치지 않는다.
-_commit: v0.9.3
+_commit: v0.9.4
 _src_path: https://github.com/CleverAIFox/aind.git
+auth: false
 data_model: false
 description: 서울시 조례와 상위법령 사이의 불일치를 찾아 근거와 함께 보여 주는 도구
+external_writes: false
 judge: false
 kind: code
 languages:
