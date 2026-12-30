@@ -4,7 +4,7 @@
     just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD" --cards  # 카드 제안도 다시
     just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD" --check  # 회귀만
 
-결과는 eval/selection-pilot/의 practice.json, source.json, pair-pilot2-길의-종류.json(cards.json은 --cards일 때).
+결과는 eval/selection-pilot/의 practice.json, source.json, pair-pilot2-정의-잎.json(cards.json은 --cards일 때).
 같은 요청은 브론즈에서 다시 읽는다.
 
 1. 주된 측정: 연습 40건의 조례안 발췌(첫 시험 입력의 「## 조례안」)에서 링크를 길의 종류로 걸러(ADR-0016) 끝까지
@@ -518,10 +518,10 @@ def compact(unit):
 
 
 def check(repo):
-    """회귀 시험: 시범 2판 여섯 단위를 다시 골라 커밋된 pair-pilot2-길의-종류.json의 sha256과 견준다. 다르면 끝 코드 1."""
+    """회귀 시험: 시범 2판 여섯 단위를 다시 골라 커밋된 pair-pilot2-정의-잎.json의 sha256과 견준다. 다르면 끝 코드 1."""
     raw, store = sources(), bronze_store()
     src = LawArticles(raw, store)
-    old = json.loads((repo / "eval/selection-pilot/pair-pilot2-길의-종류.json").read_text(encoding="utf-8"))
+    old = json.loads((repo / "eval/selection-pilot/pair-pilot2-정의-잎.json").read_text(encoding="utf-8"))
     bad = 0
     for k, v in pair_units(src, (raw, store), compare=False).items():
         if v["sha256"] != old[k]["sha256"]:  # 안전 정지는 None끼리 견준다
@@ -581,7 +581,7 @@ def main(repo, *rest):
             continue
         print("시범2판", k, v["같은_입력"], len(v["고름"]), v["모은_노드"], v["멈춘_길"], v["부른_횟수"], v["sha256"][:12])
     units = {k: compact(v) for k, v in units.items()}
-    (dest / "pair-pilot2-길의-종류.json").write_text(json.dumps(units, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    (dest / "pair-pilot2-정의-잎.json").write_text(json.dumps(units, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

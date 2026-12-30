@@ -4,11 +4,12 @@
 
 - 모으기(ADR-0008 결정 3, ADR-0016): 조문에 적힌 링크 문구(인용·위임·
   준용·정의)만 간선으로 쓴다. 깊이나 개수로 자르지 않고 길의 종류로
-  거른다. 조례가 직접 인용·준용한 조문에서 시작해 같은 법 안의 길, 준용,
-  정의는 끝까지 따라가고, 다른 법령을 다시 인용해 퍼지는 길은 받지 않고
-  「여기서 멈춤」으로 남긴다. 간 조문은 다시 가지 않는다. 깊이는 가장
-  짧은 깊이를 적는다(준용 간선은 깊이를 더하지 않는다). 안전 정지
-  (`SAFETY_NODES`)는 경보다. 닿으면 자르지 않고 `GraphTooLarge`로 실패한다.
+  거른다. 조례가 직접 인용·준용한 조문에서 시작해 같은 법 안의 길과 준용은
+  끝까지 따라가고, 다른 법령의 정의 조는 받되 거기서 더 따라가지 않는다(V1).
+  다른 법령을 다시 인용해 퍼지는 길은 받지 않고 「여기서 멈춤」으로 남긴다.
+  간 조문은 다시 가지 않는다. 깊이는 가장 짧은 깊이를 적는다(준용 간선은
+  깊이를 더하지 않는다). 안전 정지(`SAFETY_NODES`)는 경보다. 닿으면 자르지
+  않고 `GraphTooLarge`로 실패한다.
   못 가져온 링크는 지우지 않고 `미수집`과 까닭을 남긴다.
 - 고르기(ADR-0008 결정 5, #84 2026-12-29 댓글): 판정 입력에는 쟁점에 닿는
   조문과 거기까지 가는 길만 넣는다. 조례가 직접 인용한 조문이 그 칸을
@@ -258,9 +259,12 @@ def collect(
 
     깊이나 개수로 자르지 않고 길의 종류로 거른다(ADR-0016). follow가
     「경로」(기본)이면 start가 직접 인용·준용한 조문에서 시작해 같은 법
-    안의 길(법·시행령·시행규칙, 같은 법의 다른 조), 준용, 정의만 끝까지
-    따라간다. 다른 법령을 다시 인용하는 간선은 받지 않고 `stopped`(여기서
-    멈춤)에 남긴다. 정의 조인지는 대상 법령의 조 제목 목록으로 본다.
+    안의 길(법·시행령·시행규칙, 같은 법의 다른 조)과 준용은 끝까지 따라간다.
+    다른 법령의 정의 조는 받되 그 조의 링크는 따라가지 않고 `stopped`에
+    남긴다(ADR-0016 V1). 그 조에 다른 길(같은 법의 길, 준용, 조례의 직접
+    인용)로도 닿으면 따라간다. 다른 법령을 다시 인용하는 간선은 받지 않고
+    `stopped`(여기서 멈춤)에 남긴다. 정의 조인지는 대상 법령의 조 제목
+    목록으로 본다.
     「전부」이면 링크를 모두 따라간다(ADR-0008, 비교 측정용).
 
     max_hops는 측정에만 쓴다. 정수면 그 깊이까지만 받고 더 먼 링크는
@@ -290,11 +294,16 @@ def collect(
     als: dict[Ref, dict[str, str]] = {start.ref: alias}
     queue: deque[tuple[Ref, int]] = deque([(start.ref, 0)])
     seen_edges: set[tuple[Ref, Ref, str, str, str]] = set()
+    # V1: 다른 법령의 정의 조로만 닿은 조. 꺼내도 링크를 따라가지 않는다.
+    leaf: set[Ref] = set()
+    leaf_stops: dict[Ref, list[Edge]] = {}  # 꺼낸 잎 조의 멈춘 링크
     while queue:
         ref, hop = queue.popleft()
         if hop != g.depth.get(ref):
             continue  # 더 짧은 깊이로 이미 다시 넣었다
         node = g.nodes[ref]
+        if ref in leaf:
+            leaf_stops[ref] = []
         for dst, kind, phrase, para in find_links(node.text, ref.law, als[ref]):
             if dst is None:
                 key = (ref, ref, kind, phrase, para)
@@ -304,13 +313,19 @@ def collect(
                 continue
             if dst == ref:
                 continue  # 조문 머리의 자기 번호
-            if (
+            if ref in leaf:
+                leaf_stops[ref].append(Edge(ref, dst, kind, phrase, para))
+                continue
+            cross_def = False
+            crossing = (
                 follow == "경로"
                 and ref != start.ref
                 and kind != "준용"
                 and _base_law(dst.law) != _base_law(ref.law)
-                and dst not in g.nodes  # 다른 길로 이미 받은 조는 간선만 더한다
-            ):
+            )
+            if (
+                crossing and dst not in g.nodes
+            ):  # 다른 길로 이미 받은 조는 간선만 더한다
                 if not is_definition(dst.law, dst.no):
                     key = (ref, dst, "멈춤", phrase, para)
                     if key not in seen_edges:
@@ -318,6 +333,12 @@ def collect(
                         g.stopped.append(Edge(ref, dst, kind, phrase, para))
                     continue
                 kind = "정의"
+                cross_def = True
+            elif dst in leaf and not crossing:
+                # 잎으로 받은 정의 조에 다른 길로도 닿았다. 이제 따라간다.
+                leaf.discard(dst)
+                if leaf_stops.pop(dst, None) is not None:
+                    queue.append((dst, g.depth[dst]))
             nxt = hop if kind == "준용" else hop + 1
             edge = Edge(ref, dst, kind, phrase, para)
             key = (ref, dst, kind, phrase, para)
@@ -342,6 +363,8 @@ def collect(
                     g.missing[dst] = str(e.args[0]) if e.args else "받지 못함"
                     continue
                 g.nodes[dst] = art
+                if cross_def and follow == "경로":
+                    leaf.add(dst)
                 # 법 조문 안의 「법」·「영」은 그 법과 그 시행령이다.
                 base = _base_law(art.ref.law)
                 als[dst] = {"영": base + " 시행령", "규칙": base + " 시행규칙"}
@@ -351,6 +374,12 @@ def collect(
                     queue.appendleft((dst, nxt))
                 else:
                     queue.append((dst, nxt))
+    for stops in leaf_stops.values():
+        for e in stops:
+            key = (e.src, e.src if e.dst is None else e.dst, "멈춤", e.phrase, e.para)
+            if key not in seen_edges:
+                seen_edges.add(key)
+                g.stopped.append(e)
     # 정의: 「정의」 조로 닿은 간선은 용어 뜻으로 본다.
     g.edges = [
         Edge(e.src, e.dst, "정의", e.phrase, e.para)

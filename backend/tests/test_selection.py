@@ -294,3 +294,51 @@ def test_other_law_citation_stops_and_is_recorded() -> None:
 def test_follow_rejects_unknown_mode() -> None:
     with pytest.raises(ValueError):
         collect(FakeLaw(), start("법 제9조"), "20261224", {"법": LAW}, follow="무엇")
+
+
+def test_other_law_definition_is_a_leaf() -> None:
+    """다른 법령의 정의 조는 받되 더 따라가지 않는다(ADR-0016 V1).
+
+    준용은 계속 따라간다.
+    """
+    src = FakeLaw()
+    src.arts[("도로교통법", "제2조")] = Article(
+        Ref("도로교통법", "제2조"),
+        "정의",
+        '22. "긴급자동차"란 제3조에 따른 자동차를 말한다. '
+        "「자동차관리법」 제2조에 따른다.",
+    )
+    src.arts[("도로교통법", "제3조")] = Article(
+        Ref("도로교통법", "제3조"), "긴급자동차", "…"
+    )
+    src.arts[(LAW, "제17조")] = Article(
+        Ref(LAW, "제17조"), "노외주차장의 관리", "「건축법」 제5조를 준용한다."
+    )
+    src.arts[("건축법", "제5조")] = Article(
+        Ref("건축법", "제5조"), "적용의 완화", "제6조에 따른다."
+    )
+    src.arts[("건축법", "제6조")] = Article(Ref("건축법", "제6조"), "적용", "…")
+    g = collect(src, start("법 제9조제3항과 법 제17조"), "20261224", {"법": LAW})
+    assert Ref("도로교통법", "제2조") in g.nodes
+    assert ("도로교통법", "제3조") not in src.calls
+    assert sorted(e.dst.label() for e in g.stopped if e.dst) == sorted(
+        [Ref("도로교통법", "제3조").label(), Ref("자동차관리법", "제2조").label()]
+    )
+    # 준용한 다른 법령의 조와 그 법 안의 길은 따라간다.
+    assert Ref("건축법", "제6조") in g.nodes
+
+
+def test_definition_reached_another_way_is_followed() -> None:
+    """조례가 정의 조를 직접 인용하면 잎이 아니다. 그 조의 같은 법 링크를 따라간다."""
+    src = FakeLaw()
+    src.arts[("도로교통법", "제2조")] = Article(
+        Ref("도로교통법", "제2조"), "정의", '22. "긴급자동차"란 제3조에 따른 자동차'
+    )
+    src.arts[("도로교통법", "제3조")] = Article(
+        Ref("도로교통법", "제3조"), "긴급자동차", "…"
+    )
+    g = collect(
+        src, start("법 제9조제3항, 「도로교통법」 제2조"), "20261224", {"법": LAW}
+    )
+    assert Ref("도로교통법", "제3조") in g.nodes
+    assert not [e for e in g.stopped if e.src == Ref("도로교통법", "제2조")]
