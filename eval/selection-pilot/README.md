@@ -5,6 +5,7 @@
 - [docs/analysis/2026-12-29-조문-고르기-쟁점-경로.md](../../docs/analysis/2026-12-29-조문-고르기-쟁점-경로.md): 끝까지 모으기와 쟁점 경로
 - [docs/analysis/2026-12-29-링크-길의-종류-재측정.md](../../docs/analysis/2026-12-29-링크-길의-종류-재측정.md): 길의 종류로 거르기(ADR-0016)
 - [docs/analysis/2026-12-30-정의-조에서-멈춤.md](../../docs/analysis/2026-12-30-정의-조에서-멈춤.md): 다른 법령의 정의 조에서 멈춤(ADR-0016 V1)
+- [docs/analysis/2026-12-30-링크-없는-참조조문-채우기.md](../../docs/analysis/2026-12-30-링크-없는-참조조문-채우기.md): 위임 풀기, 연계 짝, BM25로 채우기(#113)
 
 | 파일 | 내용 |
 | --- | --- |
@@ -15,7 +16,9 @@
 | `pair-pilot2-길의-종류.json` | **옛 기록**(2026-12-29, ADR-0016 V1 전). 다른 법령의 정의 조 너머를 따라가 단위마다 3,000조쯤이었다. 지우지 않고 둔다 |
 | `pair-pilot2-쟁점경로.json` | **옛 기록**(2026-12-29, 링크를 모두 따라감). 여섯 단위 모두 안전 정지. 지우지 않고 둔다 |
 | `pair-pilot2.json` | **옛 기록**(2026-12-28, 홉 제한마다). 지우지 않고 둔다 |
+| `fill.json` | 링크 없는 참조조문 채우기(#113). 판정 입력에 위임 풀기, 법제처 연계 짝, BM25를 차례로 더해 단계마다 새로 맞힌 수와 늘어난 조를 적는다. 판정 입력은 바꾸지 않는다 |
 | `scripts/measure.py` | 위 파일들을 만든다. `--check`는 회귀 시험만 한다 |
+| `scripts/fill.py` | `fill.json`을 만든다 |
 
 ```sh
 just secret run uv run --directory backend python "$PWD/eval/selection-pilot/scripts/measure.py" "$PWD"
